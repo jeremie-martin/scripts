@@ -1,7 +1,7 @@
 # latest
 
-List the most recently modified files, newest at the bottom. Standalone Python 3.12+;
-no packages and no other programs are required.
+List the most recently modified files, newest at the bottom. Requires Python 3.12+.
+Git is optional and enables filtering by Git ignore rules.
 
 ```sh
 ln -s "$(pwd)/tools/latest/latest" ~/.local/bin/latest
@@ -38,12 +38,17 @@ paths in the same order, one per line, so it composes directly:
 mpv "$(latest video 1)"
 latest png 2h all | xargs -d '\n' nsxiv
 latest mp4 -0 | xargs -0 du -ch
+latest png -I               # include Git-ignored PNGs
 ```
 
 `-H` includes hidden files and directories, which are skipped by default.
 `-l` keeps the detailed listing when piped. `-0` separates paths with NUL.
-Ignore files such as `.gitignore` are never consulted, because generated
-output usually lives in ignored directories. Directory symlinks are not followed.
+By default, `latest` skips files ignored by Git, including rules from
+`.gitignore`, `.git/info/exclude` and the global excludes file. Tracked files
+are still eligible. Each search directory uses the rules of its enclosing
+Git working tree. Use `-I` (also `--include-ignored`) to include ignored files.
+Git filtering requires a Git executable and an enclosing Git working tree.
+Directory symlinks are not followed.
 
 A word is read as a count, an age, a known file type, an existing directory,
 or else an extension, in that order. Write `./png` to mean a directory named

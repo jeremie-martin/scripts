@@ -102,3 +102,40 @@ def test_does_not_follow_directory_symlinks(tmp_path):
     make(tmp_path, "real/a.png")
     (tmp_path / "loop").symlink_to(tmp_path, target_is_directory=True)
     assert paths(tmp_path) == ["real/a.png"]
+
+
+def test_git_ignore_applies_by_default_before_counting(tmp_path, monkeypatch):
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    repo = tmp_path / "repo"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    make(repo, ".gitignore", content="*.tmp\noutput/\n!keep.tmp\n")
+    make(repo, ".git/info/exclude", content="local.txt\n")
+    make(repo, "sub/.gitignore", content="nested.txt\n")
+    make(repo, "sub/keep.tmp", age=3)
+    make(repo, "sub/nested.txt", age=1)
+    make(repo, "sub/local.txt", age=1)
+    make(repo, "sub/ignore\nme.tmp")
+    make(repo, "output/deep/generated.txt")
+    make(repo, "output/tracked.txt", age=2)
+    subprocess.run(["git", "add", "-f", "output/tracked.txt"], cwd=repo, check=True)
+    assert latest(repo, "sub", "1", "-I0").stdout == "sub/ignore\nme.tmp\0"
+    assert paths(repo, "1", "sub") == ["sub/keep.tmp"]
+    assert paths(repo, "all") == ["sub/keep.tmp", "output/tracked.txt"]
+    root = str(repo / "output/deep")
+    result = latest(repo, root)
+    assert (result.returncode, result.stdout) == (1, "")
+    assert paths(repo, "--include-ignored", root) == [f"{root}/generated.txt"]
+
+
+def test_git_ignore_outside_work_tree(tmp_path):
+    make(tmp_path, ".gitignore", content="old.tmp\n")
+    make(tmp_path, "old.tmp")
+    assert paths(tmp_path) == ["old.tmp"]
+    assert paths(tmp_path, "-I") == ["old.tmp"]
+
+
+def test_search_without_git(tmp_path, monkeypatch):
+    make(tmp_path, "file.png")
+    monkeypatch.setenv("PATH", str(tmp_path))
+    assert paths(tmp_path, "png") == ["file.png"]

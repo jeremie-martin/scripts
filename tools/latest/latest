@@ -4,11 +4,12 @@
 import argparse
 import os
 import re
+import subprocess
 import sys
 import time
 
 USAGE = """\
-usage: latest [WORD ...] [-H] [-l] [-0]
+usage: latest [WORD ...] [-H] [-I] [-l] [-0]
 
 List the most recently modified files, newest at the bottom. Words may come in any order:
 
@@ -20,6 +21,7 @@ List the most recently modified files, newest at the bottom. Words may come in a
   build, ~/renders      directories to search (default: the current one)
 
   -H   include hidden files and directories
+  -I   include files ignored by Git
   -l   keep the detailed listing when piped
   -0   separate paths with NUL instead of newline
 
@@ -91,7 +93,32 @@ class Query:
         return text
 
 
-def scan(root, exts, hidden, cutoff):
+def git_ignored_paths(root):
+    try:
+        repo = subprocess.run(
+            ["git", "rev-parse", "--is-inside-work-tree"], cwd=root, capture_output=True
+        )
+    except FileNotFoundError as error:
+        if error.filename == "git":
+            return set()
+        raise
+    if repo.stdout.strip() != b"true":
+        return set()
+    ignored = subprocess.run(
+        ["git", "ls-files", "--others", "--ignored", "--exclude-standard", "-z"],
+        cwd=root,
+        capture_output=True,
+    )
+    if ignored.returncode:
+        raise ValueError(os.fsdecode(ignored.stderr).strip() or "could not list Git ignored files")
+    return {
+        os.path.join(root, os.fsdecode(path).rstrip("/"))
+        for path in ignored.stdout.split(b"\0")
+        if path
+    }
+
+
+def scan(root, exts, hidden, cutoff, ignored):
     """Yield (mtime, path, size) for matching files below root. Only matching names are stat'ed."""
     stack = [root]
     while stack:
@@ -102,7 +129,7 @@ def scan(root, exts, hidden, cutoff):
         with entries:
             for entry in entries:
                 name = entry.name
-                if not hidden and name.startswith("."):
+                if (not hidden and name.startswith(".")) or entry.path in ignored:
                     continue
                 try:
                     if entry.is_dir(follow_symlinks=False):
@@ -171,10 +198,11 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="latest", usage=USAGE, add_help=False)
     parser.add_argument("words", nargs="*")
     parser.add_argument("-H", "--hidden", action="store_true")
+    parser.add_argument("-I", "--include-ignored", action="store_true")
     parser.add_argument("-l", "--long", action="store_true")
     parser.add_argument("-0", "--null", action="store_true")
     parser.add_argument("-h", "--help", action="store_true")
-    parser.format_usage = lambda: "usage: latest [WORD ...] [-H] [-l] [-0]   (latest -h for help)\n"
+    parser.format_usage = lambda: "usage: latest [WORD ...] [-H] [-I] [-l] [-0]   (latest -h for help)\n"
     args = parser.parse_intermixed_args(argv)
     if args.help:
         sys.stdout.write(USAGE)
@@ -187,7 +215,14 @@ def main(argv=None):
 
     now = time.time()
     cutoff = now - query.within[1] if query.within else float("-inf")
-    found = [match for root in query.roots for match in scan(root, query.exts, args.hidden, cutoff)]
+    found = []
+    try:
+        for root in query.roots:
+            ignored = set() if args.include_ignored else git_ignored_paths(root)
+            found.extend(scan(root, query.exts, args.hidden, cutoff, ignored))
+    except (OSError, ValueError) as error:
+        print(f"latest: {error}", file=sys.stderr)
+        return 2
     if not found:
         print(f"latest: {query.describe()}", file=sys.stderr)
         return 1
