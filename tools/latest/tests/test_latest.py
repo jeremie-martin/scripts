@@ -1,3 +1,5 @@
+import importlib.machinery
+import importlib.util
 import os
 import subprocess
 import sys
@@ -25,13 +27,11 @@ def paths(cwd, *args):
     return result.stdout.splitlines()
 
 
-def test_lists_everything_newest_last_and_skips_hidden(tmp_path):
+def test_lists_everything_newest_last(tmp_path):
     make(tmp_path, "old.txt", age=500)
     make(tmp_path, "build/new.mp4", age=5)
     make(tmp_path, "mid.PNG", age=50)
-    make(tmp_path, ".cache/hidden.png")
     assert paths(tmp_path) == ["old.txt", "mid.PNG", "build/new.mp4"]
-    assert paths(tmp_path, "-H")[-1] == ".cache/hidden.png"
 
 
 def test_extensions_and_kinds_combine_case_insensitively(tmp_path):
@@ -84,18 +84,15 @@ def test_bad_words_are_usage_errors(tmp_path):
         assert message in result.stderr
 
 
-def test_long_listing_and_nul_output(tmp_path):
-    make(tmp_path, "sub/a b.png", age=90, content="x" * 2048)
-    make(tmp_path, "old.png", age=400 * 86400)
-    make(tmp_path, "c.png", age=3 * 3600)
-    lines = paths(tmp_path, "-l", "2")
+def test_terminal_table():
+    table = load().table
+    lines = table([(NOW - 3 * 3600, "c.png", 10), (NOW - 90, "sub/a b.png", 2048)], 1, NOW, False).splitlines()
     assert lines[0].strip() == "… 1 more"
     assert lines[1].split()[0] == "3h"
     assert lines[2].split()[0] == "1m"
     assert lines[2].endswith("  2.0K  sub/a b.png")
-    assert "\033" not in "".join(lines)
-    assert paths(tmp_path, "-l", "all")[0].split()[0] == "1y"
-    assert latest(tmp_path, "-0", "2").stdout == "c.png\0sub/a b.png\0"
+    assert table([(NOW - 400 * 86400, "old.png", 1)], 0, NOW, False).split()[0] == "1y"
+    assert "\033[" in table([(NOW, "new.png", 1)], 0, NOW, True)
 
 
 def test_does_not_follow_directory_symlinks(tmp_path):
@@ -104,38 +101,49 @@ def test_does_not_follow_directory_symlinks(tmp_path):
     assert paths(tmp_path) == ["real/a.png"]
 
 
-def test_git_ignore_applies_by_default_before_counting(tmp_path, monkeypatch):
-    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
-    repo = tmp_path / "repo"
-    subprocess.run(["git", "init", "-q", str(repo)], check=True)
-    make(repo, ".gitignore", content="*.tmp\noutput/\n!keep.tmp\n")
-    make(repo, ".git/info/exclude", content="local.txt\n")
-    make(repo, "sub/.gitignore", content="nested.txt\n")
-    make(repo, "sub/keep.tmp", age=3)
-    make(repo, "sub/nested.txt", age=1)
-    make(repo, "sub/local.txt", age=1)
-    make(repo, "sub/ignore\nme.tmp")
-    make(repo, "output/deep/generated.txt")
-    make(repo, "output/tracked.txt", age=2)
-    subprocess.run(["git", "add", "-f", "output/tracked.txt"], cwd=repo, check=True)
-    assert latest(repo, "sub", "1", "-I0").stdout == "sub/ignore\nme.tmp\0"
-    assert paths(repo, "1", "sub") == ["sub/keep.tmp"]
-    assert paths(repo, "all") == ["sub/keep.tmp", "output/tracked.txt"]
-    root = str(repo / "output/deep")
-    result = latest(repo, root)
-    assert (result.returncode, result.stdout) == (1, "")
-    assert paths(repo, "--include-ignored", root) == [f"{root}/generated.txt"]
+def test_skips_hidden_and_dependency_folders_unless_asked(tmp_path):
+    make(tmp_path, "build/out.png", age=5)
+    for path in [".cache/thumb.png", "app/node_modules/x/icon.png", "venv/lib/a.png",
+                 "lib/site-packages/b.png", "pkg/__pycache__/c.png", ".hidden.png"]:  # fmt: skip
+        make(tmp_path, path)
+    assert paths(tmp_path, "png") == ["build/out.png"]
+    assert len(paths(tmp_path, "png", "-a")) == 7
+    assert paths(tmp_path, "png", "app/node_modules") == ["app/node_modules/x/icon.png"]
+    assert paths(tmp_path / ".cache", "png") == ["thumb.png"]
 
 
-def test_git_ignore_outside_work_tree(tmp_path):
-    make(tmp_path, ".gitignore", content="old.tmp\n")
-    make(tmp_path, "old.tmp")
-    assert paths(tmp_path) == ["old.tmp"]
-    assert paths(tmp_path, "-I") == ["old.tmp"]
+def test_gitignored_files_are_listed(tmp_path):
+    make(tmp_path, ".gitignore", content="build/\n")
+    (tmp_path / ".git").mkdir()
+    make(tmp_path, "build/render.png")
+    assert paths(tmp_path) == ["build/render.png"]
 
 
-def test_search_without_git(tmp_path, monkeypatch):
-    make(tmp_path, "file.png")
-    monkeypatch.setenv("PATH", str(tmp_path))
-    assert paths(tmp_path, "png") == ["file.png"]
+def test_new_kinds(tmp_path):
+    for age, name in enumerate(["a.cpp", "b.hpp", "c.py", "d.pdf", "e.md", "f.png"]):
+        make(tmp_path, name, age=age)
+    assert paths(tmp_path, "c++") == ["b.hpp", "a.cpp"]
+    assert paths(tmp_path, "code") == ["c.py", "b.hpp", "a.cpp"]
+    assert paths(tmp_path, "doc") == ["e.md", "d.pdf"]
+
+
+def test_ctrl_c_shows_what_was_found(tmp_path, monkeypatch, capsys):
+    module = load()
+
+    def scan(*_):
+        yield NOW - 60, "first.png", 1
+        yield NOW, "second.png", 1
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(module, "scan", scan)
+    assert module.main(["png"]) == 130
+    out, err = capsys.readouterr()
+    assert out == "first.png\nsecond.png\n"
+    assert "stopped" in err
+
+
+def load():
+    loader = importlib.machinery.SourceFileLoader("latest_script", str(SCRIPT))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module

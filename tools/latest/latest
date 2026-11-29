@@ -4,26 +4,25 @@
 import argparse
 import os
 import re
-import subprocess
 import sys
 import time
+from collections import deque
 
 USAGE = """\
-usage: latest [WORD ...] [-H] [-I] [-l] [-0]
+usage: latest [WORD ...] [-a]
 
 List the most recently modified files, newest at the bottom. Words may come in any order:
 
   mp4, png, csv ...     file extensions
-  video, image, audio   common extensions of that kind (also vid, img)
+  image, video, audio   common extensions of that kind
+  code, cpp, doc        source files, C/C++ files, documents
   30m, 2h, 1d, 1w       only files modified within that long
   5                     how many to show (default 10)
   all                   no limit
   build, ~/renders      directories to search (default: the current one)
 
-  -H   include hidden files and directories
-  -I   include files ignored by Git
-  -l   keep the detailed listing when piped
-  -0   separate paths with NUL instead of newline
+Hidden folders and node_modules, venv, site-packages, __pycache__ are skipped
+unless named directly; -a searches them too. Ctrl-C shows what was found so far.
 
 A terminal gets age, date, size and path; a pipe gets bare paths:
 
@@ -38,9 +37,16 @@ KINDS = {
     "video": "mp4 mkv mov webm avi m4v mpg mpeg ts",
     "image": "png jpg jpeg webp gif bmp tif tiff avif heic jxl svg exr",
     "audio": "wav mp3 flac ogg opus m4a aac",
+    "cpp": "c cc cpp cxx h hh hpp hxx ipp inl",
+    "code": "py c cc cpp cxx h hh hpp rs go js mjs ts jsx tsx java kt swift rb sh zsh lua zig cs php sql",
+    "doc": "pdf md txt rst doc docx odt rtf tex",
 }
 KINDS = {kind: frozenset(exts.split()) for kind, exts in KINDS.items()}
-ALIASES = {"vid": "video", "videos": "video", "img": "image", "images": "image"}
+ALIASES = {
+    "vid": "video", "videos": "video", "img": "image", "images": "image",
+    "c++": "cpp", "docs": "doc",
+}  # fmt: skip
+SKIPPED_DIRS = frozenset({"node_modules", "venv", "site-packages", "__pycache__"})
 KNOWN_EXTS = frozenset().union(*KINDS.values())
 UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
 AGE = re.compile(r"(\d+)([smhdw])")
@@ -93,47 +99,27 @@ class Query:
         return text
 
 
-def git_ignored_paths(root):
-    try:
-        repo = subprocess.run(
-            ["git", "rev-parse", "--is-inside-work-tree"], cwd=root, capture_output=True
-        )
-    except FileNotFoundError as error:
-        if error.filename == "git":
-            return set()
-        raise
-    if repo.stdout.strip() != b"true":
-        return set()
-    ignored = subprocess.run(
-        ["git", "ls-files", "--others", "--ignored", "--exclude-standard", "-z"],
-        cwd=root,
-        capture_output=True,
-    )
-    if ignored.returncode:
-        raise ValueError(os.fsdecode(ignored.stderr).strip() or "could not list Git ignored files")
-    return {
-        os.path.join(root, os.fsdecode(path).rstrip("/"))
-        for path in ignored.stdout.split(b"\0")
-        if path
-    }
+def scan(root, exts, everything, cutoff):
+    """Yield (mtime, path, size) for matching files below root, shallow folders first.
 
-
-def scan(root, exts, hidden, cutoff, ignored):
-    """Yield (mtime, path, size) for matching files below root. Only matching names are stat'ed."""
-    stack = [root]
-    while stack:
+    Only matching names are stat'ed. Hidden entries and SKIPPED_DIRS are left out unless
+    everything is set; a root given directly is always searched.
+    """
+    queue = deque([root])
+    while queue:
         try:
-            entries = os.scandir(stack.pop())
+            entries = os.scandir(queue.popleft())
         except OSError:
             continue
         with entries:
             for entry in entries:
                 name = entry.name
-                if (not hidden and name.startswith(".")) or entry.path in ignored:
+                if not everything and name.startswith("."):
                     continue
                 try:
                     if entry.is_dir(follow_symlinks=False):
-                        stack.append(entry.path)
+                        if everything or name not in SKIPPED_DIRS:
+                            queue.append(entry.path)
                         continue
                     if exts:
                         _, dot, ext = name.rpartition(".")
@@ -197,12 +183,9 @@ def table(rows, hidden_count, now, color):
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="latest", usage=USAGE, add_help=False)
     parser.add_argument("words", nargs="*")
-    parser.add_argument("-H", "--hidden", action="store_true")
-    parser.add_argument("-I", "--include-ignored", action="store_true")
-    parser.add_argument("-l", "--long", action="store_true")
-    parser.add_argument("-0", "--null", action="store_true")
+    parser.add_argument("-a", "--everything", action="store_true")
     parser.add_argument("-h", "--help", action="store_true")
-    parser.format_usage = lambda: "usage: latest [WORD ...] [-H] [-I] [-l] [-0]   (latest -h for help)\n"
+    parser.format_usage = lambda: "usage: latest [WORD ...] [-a]   (latest -h for help)\n"
     args = parser.parse_intermixed_args(argv)
     if args.help:
         sys.stdout.write(USAGE)
@@ -215,25 +198,23 @@ def main(argv=None):
 
     now = time.time()
     cutoff = now - query.within[1] if query.within else float("-inf")
-    found = []
+    found, interrupted = [], False
     try:
         for root in query.roots:
-            ignored = set() if args.include_ignored else git_ignored_paths(root)
-            found.extend(scan(root, query.exts, args.hidden, cutoff, ignored))
-    except (OSError, ValueError) as error:
-        print(f"latest: {error}", file=sys.stderr)
-        return 2
+            for match in scan(root, query.exts, args.everything, cutoff):
+                found.append(match)
+    except KeyboardInterrupt:
+        interrupted = True
     if not found:
-        print(f"latest: {query.describe()}", file=sys.stderr)
-        return 1
+        print(f"latest: {'stopped; ' if interrupted else ''}{query.describe()}", file=sys.stderr)
+        return 130 if interrupted else 1
+    if interrupted:
+        print("latest: stopped; showing the newest found so far", file=sys.stderr)
     found.sort(key=lambda match: (-match[0], match[1]))
     rows = found[: query.limit][::-1]  # the newest ends up next to the prompt
 
-    tty = sys.stdout.isatty()
-    if args.null:
-        text = "".join(path + "\0" for _, path, _ in rows)
-    elif tty or args.long:
-        color = tty and "NO_COLOR" not in os.environ and os.environ.get("TERM") != "dumb"
+    if sys.stdout.isatty():
+        color = "NO_COLOR" not in os.environ and os.environ.get("TERM") != "dumb"
         text = table(rows, len(found) - len(rows), now, color)
     else:
         text = "".join(path + "\n" for _, path, _ in rows)
@@ -242,7 +223,7 @@ def main(argv=None):
         sys.stdout.buffer.flush()
     except BrokenPipeError:
         os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
-    return 0
+    return 130 if interrupted else 0
 
 
 if __name__ == "__main__":

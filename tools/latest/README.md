@@ -1,7 +1,6 @@
 # latest
 
 List the most recently modified files, newest at the bottom. Requires Python 3.12+.
-Git is optional and enables filtering by Git ignore rules.
 
 ```sh
 ln -s "$(pwd)/tools/latest/latest" ~/.local/bin/latest
@@ -15,7 +14,9 @@ any order:
 ```sh
 latest                      # the 10 newest files below here
 latest mp4                  # the 10 newest mp4 files
+latest image                # the 10 newest images of any format
 latest image build 1d       # images under build/ from the last day
+latest cpp 3                # the 3 newest C/C++ sources and headers
 latest png jpg 3            # the 3 newest png or jpg files
 latest video ~/renders all  # every video, newest last
 ```
@@ -23,7 +24,8 @@ latest video ~/renders all  # every video, newest last
 | Word | Meaning |
 | --- | --- |
 | `mp4`, `png`, `csv`, ... | file extensions, case-insensitive |
-| `video`, `image`, `audio` | common extensions of that kind (also `vid`, `img`) |
+| `image`, `video`, `audio` | common extensions of that kind (also `img`, `vid`) |
+| `code`, `cpp`, `doc` | source files, C/C++ files (also `c++`), documents |
 | `30m`, `2h`, `1d`, `1w` | only files modified within that long (`s m h d w`) |
 | `5` | how many to show; the default is 10 |
 | `all` | no limit |
@@ -31,24 +33,24 @@ latest video ~/renders all  # every video, newest last
 
 In a terminal each line shows age, modification date, size and path, with the
 newest file last, next to the prompt. A first line says how many older files
-matched but are not shown. In a pipe the output is bare
-paths in the same order, one per line, so it composes directly:
+matched but are not shown. In a pipe the output is bare paths in the same
+order, one per line, so it composes directly:
 
 ```sh
 mpv "$(latest video 1)"
 latest png 2h all | xargs -d '\n' nsxiv
-latest mp4 -0 | xargs -0 du -ch
-latest png -I               # include Git-ignored PNGs
 ```
 
-`-H` includes hidden files and directories, which are skipped by default.
-`-l` keeps the detailed listing when piped. `-0` separates paths with NUL.
-By default, `latest` skips files ignored by Git, including rules from
-`.gitignore`, `.git/info/exclude` and the global excludes file. Tracked files
-are still eligible. Each search directory uses the rules of its enclosing
-Git working tree. Use `-I` (also `--include-ignored`) to include ignored files.
-Git filtering requires a Git executable and an enclosing Git working tree.
-Directory symlinks are not followed.
+Hidden files and folders are skipped, and so are `node_modules`, `venv`,
+`site-packages` and `__pycache__`: nobody's latest file lives there, and in a
+home directory they hold most of the files. A folder named directly is always
+searched (`latest ~/.config`, `latest app/node_modules`); `-a` searches
+everything. Files ignored by Git are listed like any other, since build outputs
+and renders are usually what you are looking for. Directory symlinks are not
+followed.
+
+Shallow folders are searched first. Ctrl-C stops a long search and shows the
+newest files found so far; the exit status is then 130.
 
 A word is read as a count, an age, a known file type, an existing directory,
 or else an extension, in that order. Write `./png` to mean a directory named
