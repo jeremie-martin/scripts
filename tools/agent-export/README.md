@@ -28,8 +28,11 @@ Antigravity CLI, use the conversation ID from `~/.gemini/antigravity-cli/brain/<
 or select the conversation by project and title in the picker. All three providers
 also accept a direct path to a JSONL transcript. In a terminal, the transcript is saved in the current directory under
 the session's start date and title, and the command reports its size in tokens.
-Re-exporting a session replaces its own file; a different session with the same
-title gets its ID appended instead of overwriting.
+For automatically named files, re-exporting updates an existing transcript when
+its header or JSON messages identify the same source log. If a name is already
+taken, the exporter adds a short session ID and, if needed, a number. An empty
+JSON array carries no source information, so a later export preserves that file.
+An explicit output filename writes to the path you chose.
 
 ```sh
 agent-export SESSION_ID -o notes/         # into a directory, with the default name
@@ -99,11 +102,17 @@ merged. In-log rollbacks are marked, with the earlier exchanges retained.
 Antigravity CLI writes its transcripts in `brain/<id>/.system_generated/logs/`.
 ID lookup and the picker prefer `transcript_full.jsonl` and fall back to
 `transcript.jsonl` when only the compact copy exists. An explicit JSONL path
-exports that file. The export keeps user requests, replies, attachment references,
+exports that file. Outside the provider directory, the exporter derives the ID
+from the resolved file path so copies with identical filenames can be exported
+together. The export keeps user requests, replies, attachment references,
 and readable checkpoint summaries. It omits model thinking and injected IDE
 context. With `--include-tools`, it also includes the calls and results recorded
 in the transcript. Skipped step numbers and truncation affecting the selected
-export produce warnings and prevent a `--strict` export.
+export produce warnings and prevent a `--strict` export. Truncation confined
+to discarded IDE context or thinking is ignored. If a damaged or unframed
+request has multiple indistinguishable boundaries, the exporter warns and keeps
+the prefix it can identify as user text. Strict checks apply to the selected
+conversation, including any joined files.
 
 Images, audio, and documents retain references or explicit embedded-attachment
 placeholders; their binary contents are not included. Some Codex compactions

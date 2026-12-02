@@ -1273,13 +1273,6 @@ def test_future_codex_completed_item_warns_and_strict_keeps_existing_output(tmp_
     assert output.read_text() == "Keep this export"
 
 
-@pytest.fixture
-def audit_logs():
-    from runpy import run_path
-
-    return run_path(str(Path(__file__).parents[1] / "dev/audit_agent_export.py"))["audit"]
-
-
 def test_audit_checks_both_modes_and_joins_without_exposing_text(tmp_path: Path, audit_logs) -> None:
 
     write_jsonl(tmp_path / "first.jsonl", [

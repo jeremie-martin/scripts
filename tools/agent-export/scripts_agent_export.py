@@ -6,6 +6,7 @@ Model reasoning, injected context, and bookkeeping records remain omitted.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -16,14 +17,17 @@ import sys
 import unicodedata
 import warnings
 from collections import Counter
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from contextlib import suppress
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from enum import StrEnum
-from itertools import islice
+from functools import cache
+from itertools import count, islice
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Annotated, Literal
-from urllib.parse import unquote
+from urllib.request import url2pathname
 
 import typer
 
@@ -79,7 +83,7 @@ class ExportWarning(UserWarning):
     """A limitation that may affect the completeness of an export."""
 
 
-DEFAULT_SESSION_ROOTS = (Path.home() / ".claude", Path.home() / ".codex", Path.home() / ".gemini" / "antigravity-cli")
+DEFAULT_SESSION_ROOTS = (Path("~/.claude"), Path("~/.codex"), Path("~/.gemini/antigravity-cli"))
 
 # Codex stores injected setup context as a user-role response item. Claude
 # stores command/task plumbing as user records too. These prefixes are not
@@ -772,57 +776,105 @@ def _antigravity_media(record: Record) -> Iterator[str]:
         yield f"[{kind}: {reference}]"
 
 
+_TRUNCATION = re.compile(r"<truncated \d+ bytes>")
+_METADATA_TAGS = ("<ADDITIONAL_METADATA>", "<USER_SETTINGS_CHANGE>")
+_REQUEST_END = re.compile(r"</USER_REQUEST>\s*(?=<ADDITIONAL_METADATA>|<USER_SETTINGS_CHANGE>|\Z)")
+
+
 def _antigravity_request(content: str) -> str:
-    # Additional metadata can include IDE context, slash command definitions, and model instructions.
-    if not content.startswith("<USER_REQUEST>"):
-        return content.strip()
-    body = content.removeprefix("<USER_REQUEST>")
-    # Match the outer boundary even if a prompt quotes the closing tag.
-    boundary = re.search(r"</USER_REQUEST>\s*(?:<ADDITIONAL_METADATA>|<USER_SETTINGS_CHANGE>|$)", body)
-    if boundary:
-        return body[:boundary.start()].strip()
-    # A compact transcript can remove the boundary entirely. Its tail may be injected context.
-    return re.split(r"</USER_REQUEST>|<ADDITIONAL_METADATA>|<USER_SETTINGS_CHANGE>|(?=<truncated \d+ bytes>)", body, maxsplit=1)[0].strip()
+    body = content.strip()
+    if body.startswith(_METADATA_TAGS):
+        return ""
+    if not body.startswith("<USER_REQUEST>"):
+        return body
+    body = body.removeprefix("<USER_REQUEST>")
+    # The provider puts the outer closing tag on its own line. Prefer that
+    # boundary over an inline example in the prompt or in the IDE context.
+    boundaries = list(_REQUEST_END.finditer(body))
+    separated = [match for match in boundaries if "\n" in match[0] or match.end() == len(body)]
+    candidates = separated or boundaries
+    if candidates:
+        if len(candidates) > 1 and candidates[-1].end() != len(body):
+            # Unescaped, identically framed tags could be quoted in either the
+            # prompt or private metadata. Keep only the unambiguous prefix.
+            warnings.warn("Ambiguous Antigravity request boundary; see source log", ExportWarning, stacklevel=2)
+            return body[:candidates[0].start()].strip()
+        return body[:candidates[-1].start()].strip()
+    # A compact copy can truncate the closing tag. Retain just the known prefix.
+    if not _TRUNCATION.search(body):
+        warnings.warn("Missing Antigravity request boundary; see source log", ExportWarning, stacklevel=2)
+    prefix = re.split(r"</USER_REQUEST>|<ADDITIONAL_METADATA>|<USER_SETTINGS_CHANGE>", body, maxsplit=1)[0]
+    marker = _TRUNCATION.search(prefix)
+    return (prefix[:marker.end()] if marker else prefix).strip()
 
 
-def _antigravity_record(record: Record, *, include_tools: bool) -> Iterator[Entry]:
-    kind, source = record.get("type"), record.get("source")
+def _antigravity_text(record: Record) -> str:
     content = record.get("content", "")
     if not isinstance(content, str):
         warnings.warn("Unsupported Antigravity content", ExportWarning, stacklevel=2)
-        content = ""
-    if kind == "USER_INPUT" and source == "USER_EXPLICIT":
-        if message := _message("USER", [_antigravity_request(content), *_antigravity_media(record)]):
+        return ""
+    if record["type"] == "USER_INPUT":
+        return _antigravity_request(content)
+    if record["type"] == "CHECKPOINT":
+        summary = re.search(r"^<summary>\s*(.*?)\s*</summary>[ \t]*$", content.replace("\r\n", "\n").replace("\r", "\n"), re.M | re.S)
+        return summary[1] if summary else ""
+    return content.strip()
+
+
+def _antigravity_record(record: Record, location: str, *, include_tools: bool, activity: bool, models: bool) -> Iterator[Entry]:
+    kind, source = record.get("type"), record.get("source")
+    # Track the projection of each retained field. A compact log marks the whole
+    # field even when its only omission is in discarded metadata or tool arguments.
+    retained = {"step_index": record.get("step_index")}
+    if (kind, source) in {("USER_INPUT", "USER_EXPLICIT"), ("PLANNER_RESPONSE", "MODEL")}:
+        content = _antigravity_text(record)
+        media = list(_antigravity_media(record))
+        retained.update(content=content, media=media)
+        if kind == "PLANNER_RESPONSE" and models:
+            retained["model"] = record.get("model")
+            if model := record.get("model"):
+                yield ModelChange(str(model))
+        if message := _message("USER" if kind == "USER_INPUT" else "AGENT", [content, *media]):
+            retained["created_at"] = record.get("created_at")
             yield message
-    elif kind == "PLANNER_RESPONSE" and source == "MODEL":
-        if model := record.get("model"):
-            yield ModelChange(str(model))
-        if message := _message("AGENT", [content, *_antigravity_media(record)]):
-            yield message
-        for call in record.get("tool_calls") or []:
-            if not isinstance(call, dict) or not isinstance(call.get("name"), str):
-                warnings.warn("Unsupported Antigravity tool call", ExportWarning, stacklevel=2)
-                continue
-            target = _mapping(call.get("args")).get("Path")
-            if use := _tool_use(call["name"], (target,) if isinstance(target, str) else ()):
-                yield use
-            if include_tools:
-                yield _tool_message(call)
-    elif kind == "GENERIC" and source == "MODEL":
+        if kind == "PLANNER_RESPONSE" and (activity or include_tools):
+            visible_calls = []
+            for call in record.get("tool_calls") or []:
+                if not isinstance(call, dict) or not isinstance(call.get("name"), str):
+                    warnings.warn("Unsupported Antigravity tool call", ExportWarning, stacklevel=2)
+                    continue
+                target = _mapping(call.get("args")).get("Path")
+                if activity and (use := _tool_use(call["name"], (target,) if isinstance(target, str) else ())):
+                    visible_calls.append(use)
+                    yield use
+                if include_tools:
+                    retained["created_at"] = record.get("created_at")
+                    detail = _tool_message(call)
+                    visible_calls.append(detail.text)
+                    yield detail
+            retained["tool_calls"] = visible_calls
+    elif (kind, source) == ("GENERIC", "MODEL"):
         if include_tools:
-            payload = {key: record[key] for key in ("step_index", "status", "content", "error") if key in record}
+            keys = ("step_index", "status", "content", "error")
+            payload = {key: record[key] for key in keys if key in record}
             if record.get("media"):
                 payload["media"] = list(_antigravity_media(record))
+            retained.update({key: payload.get(key) for key in (*keys, "media")})
+            retained["created_at"] = record.get("created_at")
             yield _tool_message(payload, result=True)
-    elif kind == "CHECKPOINT" and source == "SYSTEM":
-        # The checkpoint also repeats user prompts and injects instructions for resuming.
-        summary = re.search(r"^<summary>\s*(.*?)\s*</summary>$", content, re.M | re.S)
-        yield Message("SUMMARY", summary[1]) if summary else Message("NOTICE", "Context compacted.")
+    elif (kind, source) == ("CHECKPOINT", "SYSTEM"):
+        summary = _antigravity_text(record)
+        retained.update(content=summary or record.get("content"), created_at=record.get("created_at"))
+        yield Message("SUMMARY", summary) if summary else Message("NOTICE", "Context compacted.")
     elif (kind, source) != ("SYSTEM_MESSAGE", "SYSTEM"):
         warnings.warn(f"Unsupported Antigravity step: {kind} ({source})", ExportWarning, stacklevel=2)
 
+    for key in retained.keys() & set(record.get("truncated_fields") or []):
+        if _TRUNCATION.search(str(retained[key])) or not _TRUNCATION.search(str(record.get(key))):
+            warnings.warn(f"{location}: truncated Antigravity {kind} field {key}", ExportWarning, stacklevel=2)
 
-def _antigravity_entries(path: Path, *, include_tools: bool = False) -> Iterator[Entry]:
+
+def _antigravity_entries(path: Path, *, include_tools: bool = False, activity: bool = True, models: bool = True) -> Iterator[Entry]:
     expected = 0
     for record in _records(path):
         location = f"{path}:{record['_line']}"
@@ -832,12 +884,7 @@ def _antigravity_entries(path: Path, *, include_tools: bool = False) -> Iterator
                 count = _plural(index - expected, "step")
                 warnings.warn(f"{location}: Antigravity transcript skips {count} before step {index}", ExportWarning, stacklevel=2)
             expected = index + 1
-        kind = record.get("type")
-        truncated = record.get("truncated_fields") or []
-        exports_content = kind in {"USER_INPUT", "PLANNER_RESPONSE", "CHECKPOINT"} or (include_tools and kind == "GENERIC")
-        if ("content" in truncated and exports_content) or ("tool_calls" in truncated and kind == "PLANNER_RESPONSE"):
-            warnings.warn(f"{location}: truncated Antigravity {kind} record", ExportWarning, stacklevel=2)
-        for entry in _antigravity_record(record, include_tools=include_tools):
+        for entry in _antigravity_record(record, location, include_tools=include_tools, activity=activity, models=models):
             if isinstance(entry, Message):
                 yield replace(entry, source=str(path), line=record["_line"], timestamp=record.get("created_at"))
             else:
@@ -1119,19 +1166,7 @@ def continuation_paths(path: Path) -> list[Path]:
     return paths
 
 
-def conversation_entries(
-    path: Path, *, single_session: bool = False, session_format: SessionFormat | None = None, include_tools: bool = False
-) -> Iterator[Entry]:
-    """Yield the entries of a session, joined with its explicit continuations."""
-
-    session_format = session_format or detect_session_format(path)
-    if session_format is SessionFormat.CODEX:
-        paths = [path] if single_session else codex_continuation_paths(path)
-        yield from _codex_entries(path, paths=paths, include_tools=include_tools)
-        return
-    if session_format is SessionFormat.ANTIGRAVITY:
-        yield from _antigravity_entries(path, include_tools=include_tools)
-        return
+def _claude_conversation_entries(path: Path, single_session: bool, include_tools: bool) -> Iterator[Entry]:
     paths = [path] if single_session else continuation_paths(path)
     seen: set[str] = set()
     calls: dict[str, tuple[str, Record]] = {}
@@ -1139,6 +1174,25 @@ def conversation_entries(
         if len(paths) > 1:
             yield Message("NOTICE", f"Session {source.stem}", source=str(source))
         yield from _claude_entries(source, seen, calls, include_tools=include_tools)
+
+
+def conversation_entries(
+    path: Path, *, single_session: bool = False, session_format: SessionFormat | None = None, include_tools: bool = False,
+    activity: bool = True, models: bool = True,
+) -> Iterator[Entry]:
+    """Yield the selected entries from a session and its explicit continuations."""
+    session_format = session_format or detect_session_format(path)
+    if session_format is SessionFormat.ANTIGRAVITY:
+        yield from _antigravity_entries(path, include_tools=include_tools, activity=activity, models=models)
+        return
+    if session_format is SessionFormat.CODEX:
+        paths = [path] if single_session else codex_continuation_paths(path)
+        entries = _codex_entries(path, paths=paths, include_tools=include_tools)
+    else:
+        entries = _claude_conversation_entries(path, single_session, include_tools)
+    for entry in entries:
+        if (activity or not isinstance(entry, ToolUse)) and (models or not isinstance(entry, ModelChange)):
+            yield entry
 
 
 def conversation_from(path: Path, *, single_session: bool = False) -> Iterator[Message]:
@@ -1232,33 +1286,23 @@ def _claude_info(path: Path) -> SessionInfo:
     return info
 
 
-_codex_title_cache: dict[Path, dict[str, str]] = {}
-
-
-def _codex_title(path: Path, session_id: str) -> str | None:
-    """Codex keeps short thread names in session_index.jsonl beside its sessions directory."""
-
-    for parent in [*path.parents, Path.home() / ".codex"]:
-        index = parent / "session_index.jsonl"
-        if index.is_file():
-            break
-    else:
-        return None
-    if index not in _codex_title_cache:
-        titles: dict[str, str] = {}
-        try:
-            for line in index.read_text(encoding="utf-8", errors="replace").splitlines():
+def _session_index(index: Path) -> Record:
+    try:
+        if index.suffix == ".json":
+            return _mapping(_json_object(index.read_text(encoding="utf-8")).get("conversations"))
+        titles = {}
+        with index.open(encoding="utf-8") as handle:
+            for line in handle:
                 record = _json_object(line)
                 name = record.get("thread_name")
                 if isinstance(record.get("id"), str) and isinstance(name, str) and name.strip():
                     titles[record["id"]] = name.strip()
-        except OSError:
-            pass
-        _codex_title_cache[index] = titles
-    return _codex_title_cache[index].get(session_id)
+        return titles
+    except (OSError, UnicodeError):
+        return {}
 
 
-def _codex_info(path: Path) -> SessionInfo:
+def _codex_info(path: Path, read_index: Callable[[Path], Record]) -> SessionInfo:
     match = UUID_SUFFIX.search(path.stem)
     info = SessionInfo(path, SessionFormat.CODEX, match[1] if match else path.stem)
     meta: Record = {}
@@ -1285,45 +1329,53 @@ def _codex_info(path: Path) -> SessionInfo:
     info.started = _time(meta.get("timestamp"))
     source = meta.get("source")
     info.interactive = source is None or (isinstance(source, str) and source != "exec" and meta.get("thread_source") != "subagent")
-    info.title = _codex_title(path, info.id)
+    for parent in (*path.parents, Path.home() / ".codex"):
+        index = parent / "session_index.jsonl"
+        if index.is_file():
+            info.title = read_index(index).get(info.id)
+            break
     return info
 
 
-def _antigravity_info(path: Path) -> SessionInfo:
+def _antigravity_info(path: Path, read_index: Callable[[Path], Record]) -> SessionInfo:
     session = _antigravity_session_dir(path)
-    info = SessionInfo(path, SessionFormat.ANTIGRAVITY, session.name if session else path.stem)
+    session_id = session.name if session else hashlib.sha256(os.fsencode(path.resolve())).hexdigest()
+    info = SessionInfo(path, SessionFormat.ANTIGRAVITY, session_id)
     for record in _records(path):
         info.started = info.started or _time(record.get("created_at"))
         if record.get("type") == "USER_INPUT" and record.get("source") == "USER_EXPLICIT":
-            text = record.get("content")
-            info.first_prompt = _one_line(_antigravity_request(text)) if isinstance(text, str) else None
+            info.first_prompt = _one_line(_antigravity_text(record))
             info.first_prompt = info.first_prompt or next(_antigravity_media(record), None)
             if info.first_prompt:
                 break
     if session:
         metadata = session.parent.parent / "cache" / "conversation_metadata.json"
-        try:
-            conversations = _mapping(_json_object(metadata.read_text(encoding="utf-8")).get("conversations"))
-        except (OSError, UnicodeError):
-            return info
-        item = _mapping(conversations.get(info.id))
+        item = _mapping(read_index(metadata).get(info.id))
         summary = _mapping(item.get("summary"))
         info.interactive = not (item.get("is_internal") or summary.get("Internal"))
         title = summary.get("Title")
         info.title = title.strip() if isinstance(title, str) and title.strip() else None
         uris = summary.get("WorkspaceURIs")
-        if isinstance(uris, list) and uris and isinstance(uris[0], str) and uris[0].startswith("file:///"):
-            info.cwd = unquote(uris[0].removeprefix("file://"))
+        if isinstance(uris, list) and uris and isinstance(uris[0], str):
+            uri = uris[0].removeprefix("file://")
+            if uri != uris[0]:
+                if uri.startswith("localhost/"):
+                    uri = uri[len("localhost"):]
+                if uri.startswith("/") or os.name == "nt":
+                    with suppress(OSError):
+                        info.cwd = url2pathname(uri if uri.startswith("/") else "//" + uri)
     return info
 
 
-def session_info(path: Path, session_format: SessionFormat | None = None) -> SessionInfo:
+def session_info(
+    path: Path, session_format: SessionFormat | None = None, *, read_index: Callable[[Path], Record] = _session_index
+) -> SessionInfo:
     """Describe a session without exporting it."""
 
     session_format = session_format or detect_session_format(path)
     if session_format is SessionFormat.ANTIGRAVITY:
-        return _antigravity_info(path)
-    return _claude_info(path) if session_format is SessionFormat.CLAUDE else _codex_info(path)
+        return _antigravity_info(path, read_index)
+    return _claude_info(path) if session_format is SessionFormat.CLAUDE else _codex_info(path, read_index)
 
 
 def session_title(info: SessionInfo, messages: Iterable[Message] = ()) -> str:
@@ -1342,7 +1394,7 @@ def _home(path: str) -> str:
 
 
 def _within(path: str | None, directory: str) -> bool:
-    return path is not None and (path == directory or path.startswith(directory.rstrip(os.sep) + os.sep))
+    return path is not None and Path(path).is_relative_to(directory)
 
 
 def _relative(path: str, cwd: str | None) -> str:
@@ -1435,6 +1487,18 @@ def _span(entries: Sequence[Entry], info: SessionInfo) -> str | None:
     return text
 
 
+def _fact(label: str, value: str, markdown: bool) -> str:
+    return f"- **{label}:** {value}" if markdown else f"{label}: {value}"
+
+
+def _source_facts(info: SessionInfo, markdown: bool) -> tuple[str, str]:
+    code = "`" if markdown else ""
+    return (
+        _fact("Session", f"{AGENT_NAMES[info.format]} {code}{info.id}{code}", markdown),
+        _fact("Log", f"{code}{_home(str(info.path))}{code}", markdown),
+    )
+
+
 def _header(info: SessionInfo, entries: Sequence[Entry], markdown: bool, activity: bool) -> list[str]:
     code = "`" if markdown else ""
     facts = []
@@ -1444,17 +1508,16 @@ def _header(info: SessionInfo, entries: Sequence[Entry], markdown: bool, activit
         facts.append(("Date", span))
     if models := _models(entries):
         facts.append(("Models" if len(models) > 1 else "Model", ", then ".join(map(_describe_model, models))))
-    facts.append(("Session", f"{AGENT_NAMES[info.format]} {code}{info.id}{code}"))
-    facts.append(("Log", f"{code}{_home(str(info.path))}{code}"))
+    header = "\n".join([*(_fact(label, value, markdown) for label, value in facts), *_source_facts(info, markdown)])
     note = "Visible conversation only: reasoning, tool calls and their output, and injected context are omitted."
     if any(isinstance(entry, Message) and entry.role in TOOL_ROLES for entry in entries):
         note = "Conversation with recorded tool calls and results: reasoning and injected context are omitted."
     if activity:
         note += " Each agent turn ends with a one-line summary of its tool activity."
-    title = session_title(info, (entry for entry in entries if isinstance(entry, Message)))
+    title = " ".join(session_title(info, (entry for entry in entries if isinstance(entry, Message))).splitlines())
     if markdown:
-        return [f"# {title}", "\n".join(f"- **{label}:** {value}" for label, value in facts), f"*{note}*", "---"]
-    return [title, "\n".join(f"{label}: {value}" for label, value in facts), note]
+        return [f"# {title}", header, f"*{note}*", "---"]
+    return [title, header, note]
 
 
 def _quote(text: str) -> str:
@@ -1519,10 +1582,13 @@ def recent_sessions(roots: Sequence[Path] = DEFAULT_SESSION_ROOTS, limit: int = 
                 continue
     found.sort(key=lambda item: item[0], reverse=True)
     sessions = []
+    read_index = cache(_session_index)
     for mtime, path, session_format in found[:limit]:
         # A discovered log can disappear before the picker reads its first prompt.
         try:
-            info = session_info(path, session_format)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", ExportWarning)
+                info = session_info(path, session_format, read_index=read_index)
         except (OSError, SessionError):
             continue
         if info.interactive and info.first_prompt:
@@ -1534,7 +1600,7 @@ def recent_sessions(roots: Sequence[Path] = DEFAULT_SESSION_ROOTS, limit: int = 
 def _picker_row(info: SessionInfo, here: str) -> str:
     when = info.updated.strftime("%b %d %H:%M") if info.updated else ""
     agent = info.format.value
-    folder = "." if info.cwd == here else _home(info.cwd or "?")
+    folder = "." if info.cwd and Path(info.cwd) == Path(here) else _home(info.cwd or "?")
     folder = folder if len(folder) <= 28 else "…" + folder[-27:]
     title = " ".join((info.title or info.first_prompt or info.id).split())
     return f"{info.path}\t{when:<12}  {agent:<11}  {folder:<28}  {title}"
@@ -1592,20 +1658,59 @@ def default_filename(info: SessionInfo, title: str, suffix: str = ".md") -> str:
     """DATE-TITLE.md, dated by when the session started."""
 
     date = (info.started or info.updated or datetime.now().astimezone()).strftime("%Y-%m-%d")
-    return f"{date}-{_slug(title) or info.id[:8]}{suffix}"
+    return f"{date}-{_slug(title) or _slug(info.id[:8]) or 'session'}{suffix}"
 
 
-def _unclaimed(path: Path, session_id: str) -> Path:
-    """Re-exporting a session replaces its file; a different session gets its own name."""
-
+def _same_source(candidate: Path, info: SessionInfo, output_format: str) -> bool:
+    """Read provenance only from the generated header or the first JSON message."""
+    if candidate.is_symlink() or not candidate.is_file():
+        return False
     try:
-        with path.open(encoding="utf-8", errors="replace") as handle:
-            existing = handle.read(4096)
-    except FileNotFoundError:
-        return path
-    except OSError:
-        existing = ""
-    return path if session_id in existing else path.with_stem(f"{path.stem}-{session_id[:8]}")
+        with candidate.open(encoding="utf-8") as handle:
+            if output_format == "json":
+                messages = json.load(handle)
+                return isinstance(messages, list) and bool(messages) and _mapping(messages[0]).get("source") == str(info.path)
+            markdown = output_format == "markdown"
+            title, separator = handle.readline(), handle.readline()
+            if (markdown and not title.startswith("# ")) or separator != "\n":
+                return False
+            session_line, log_line = _source_facts(info, markdown)
+            for line in handle:
+                if not line.strip():
+                    break
+                if line.rstrip("\n") == session_line:
+                    return handle.readline().rstrip("\n") == log_line
+    except (OSError, ValueError):
+        pass
+    return False
+
+
+def _save_named(path: Path, info: SessionInfo, output_format: str, text: str) -> Path:
+    """Claim new filenames exclusively. Publish complete exports by atomic replacement."""
+    short_id = _slug(info.id[:8]) or "session"
+    with TemporaryDirectory(dir=path.parent) as staging:
+        pending = Path(staging) / "export"
+        pending.write_text(text, encoding="utf-8")
+        for index in count():
+            candidate = path
+            if index:
+                suffix = short_id if index == 1 else f"{short_id}-{index}"
+                candidate = path.with_stem(f"{path.stem}-{suffix}")
+            try:
+                candidate.touch(exist_ok=False)
+            except FileExistsError:
+                if not _same_source(candidate, info, output_format):
+                    continue
+                reserved = False
+            else:
+                reserved = True
+            try:
+                pending.replace(candidate)
+            except OSError:
+                if reserved:
+                    candidate.unlink(missing_ok=True)
+                raise
+            return candidate
 
 
 def _stdout_is_terminal() -> bool:
@@ -1653,12 +1758,20 @@ def export(
     if output_format not in {None, *FORMAT_SUFFIXES}:
         raise typer.BadParameter("Choose markdown, text, or json", param_hint="--format")
     try:
+        explicit = Path(output).expanduser() if output and output != "-" else None
+        auto_name = explicit.is_dir() if explicit else output != "-" and _stdout_is_terminal()
+        if explicit and not auto_name:
+            output_format = output_format or SUFFIX_FORMATS.get(explicit.suffix.lower())
+        output_format = output_format or "markdown"
+        path = pick_session() if source is None else resolve_session(source.strip())
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always", ExportWarning)
-            path = pick_session() if source is None else resolve_session(source.strip())
             session_format = detect_session_format(path)
             entries = list(
-                conversation_entries(path, single_session=single_session, session_format=session_format, include_tools=include_tools)
+                conversation_entries(
+                    path, single_session=single_session, session_format=session_format, include_tools=include_tools,
+                    activity=activity and output_format != "json", models=output_format != "json",
+                )
             )
             info = session_info(path, session_format)
             if not single_session:
@@ -1673,28 +1786,21 @@ def export(
 
         messages = [entry for entry in entries if isinstance(entry, Message)]
         info.title = session_title(info, messages)
-        explicit = Path(output).expanduser() if output and output != "-" else None
-        if explicit and not explicit.is_dir():
-            output_format = output_format or SUFFIX_FORMATS.get(explicit.suffix.lower())
-        output_format = output_format or "markdown"
-        if output == "-" or (output is None and not _stdout_is_terminal()):
-            destination = None
-        elif explicit and not explicit.is_dir():
-            destination = explicit
-        else:
-            name = default_filename(info, info.title, FORMAT_SUFFIXES[output_format])
-            destination = _unclaimed((explicit or Path.cwd()) / name, info.id)
-
-        text = render(entries, output_format, info=info, activity=activity)
+        text = render(entries, output_format, info=info, activity=activity) + "\n"
         if not messages:
             typer.echo("No conversation messages found in this session.", err=True)
-        if destination is None:
-            typer.echo(text)
+        if auto_name:
+            name = default_filename(info, info.title, FORMAT_SUFFIXES[output_format])
+            destination = _save_named((explicit or Path.cwd()) / name, info, output_format, text)
+        elif explicit:
+            destination = explicit
+            resolved = destination.resolve()
+            if resolved == path or resolved.suffix == ".jsonl":
+                raise SessionError("Refusing to overwrite a session log; choose a .md, .txt, or .json output file.")
+            destination.write_text(text, encoding="utf-8")
+        else:
+            typer.echo(text, nl=False)
             return
-        resolved = destination.resolve()
-        if resolved == path or resolved.suffix == ".jsonl":
-            raise SessionError("Refusing to overwrite a session log; choose a .md, .txt, or .json output file.")
-        destination.write_text(text + "\n", encoding="utf-8")
         tokens = len(text) // 4
         size = f"{tokens / 1000:.0f}k" if tokens >= 1000 else str(tokens)
         typer.echo(f"Saved {_shown(destination)} ({_plural(len(messages), 'message')}, ≈{size} tokens)", err=True)

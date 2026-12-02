@@ -27,6 +27,7 @@ from scripts_agent_export import (
     ExportWarning,
     Message,
     SessionError,
+    _antigravity_text,
     _antigravity_transcript,
     conversation_entries,
     detect_session_format,
@@ -95,7 +96,10 @@ def audit(roots: list[Path], days: float) -> dict:
                     kind = record.get("type")
                     if kind in ANTIGRAVITY_TYPES and "step_index" in record:
                         provider = "antigravity"
-                        dialogue = kind in {"USER_INPUT", "PLANNER_RESPONSE"} and (record.get("content") or record.get("media"))
+                        speaker = (kind, record.get("source"))
+                        dialogue = speaker in {("USER_INPUT", "USER_EXPLICIT"), ("PLANNER_RESPONSE", "MODEL")} and (
+                            _antigravity_text(record) or record.get("media")
+                        )
                         if dialogue or kind == "CHECKPOINT":
                             expected_dialogue_lines.add(number)
                         if kind == "GENERIC":
