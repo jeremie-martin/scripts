@@ -46,6 +46,8 @@ make install-screenshot-ocr        # explicitly opt into heavy OCR dependencies
 Standalone tools are symlinked into `uv tool dir --bin`. Set `BINDIR` to
 override it. These Make targets require GNU ln and refuse existing unrelated
 files or links. Remove a standalone tool's symlink to uninstall it.
+Before replacing a previous editable install of `quick` or `gdiffpath`, uninstall
+its uv package (`scripts-quick` or `scripts-gdiffpath`) to release the command name.
 You can also link or copy the executable yourself; see its README.
 System programs such as ffmpeg and desktop clipboard utilities are not installed
 automatically.

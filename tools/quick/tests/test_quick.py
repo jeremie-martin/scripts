@@ -18,7 +18,8 @@ def test_quick_validates_before_creating_directories(tmp_path, name):
 
 
 def test_quick_no_git_and_clean_stdout(tmp_path, capsys):
-    assert quick.main(["sample", "empty", "--base", str(tmp_path), "--no-git"]) == 0
+    assert quick.main(["sample", "--no-git", "node", "--base", str(tmp_path)]) == 0
+    assert (tmp_path / "sample/src/index.ts").is_file()
     assert capsys.readouterr().out == f"{tmp_path / 'sample'}\n"
     assert not (tmp_path / "sample" / ".git").exists()
     assert (tmp_path / "sample" / "README.md").read_text() == "# sample\n"

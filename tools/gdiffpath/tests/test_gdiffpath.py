@@ -26,7 +26,9 @@ def test_git_paths_preserve_spaces_and_exclude_real_binary_files(tmp_path):
     assert gdiffpath() == "../with spaces.txt\n"
 
     git(*identity, "commit", "-qm", "Add files")
-    assert gdiffpath() == ""
+    (tmp_path / "with spaces.txt").write_text("changed")
+    assert gdiffpath("--staged") == ""
+    assert gdiffpath("--no-staged") == gdiffpath() == "../with spaces.txt\n"
     assert gdiffpath("HEAD") == "../with spaces.txt\n"
     assert gdiffpath("--target", "HEAD") == "../with spaces.txt\n"
     assert gdiffpath("HEAD~1..HEAD") == "../with spaces.txt\n"

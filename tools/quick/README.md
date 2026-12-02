@@ -3,10 +3,13 @@
 Create a small Python, Node, C++, or empty project. Standalone Python 3.12+; no
 packages are required.
 
+If you previously installed the editable uv package, run `uv tool uninstall scripts-quick`
+to release the command name. Then install from the repository root.
+
 ```sh
 ln -s "$(pwd)/tools/quick/quick" ~/.local/bin/quick
 quick scratch python
-quick scratch empty --no-git
+quick demo --no-git node
 cd "$(quick idea)"
 ```
 

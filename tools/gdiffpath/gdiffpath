@@ -34,7 +34,7 @@ def main(argv=None):
         "With no argument: everything changed since HEAD, staged or not.",
     )
     parser.add_argument("target", nargs="?", default="", help="a commit (its own changes) or a range such as main..HEAD")
-    parser.add_argument("--staged", action="store_true", help="only what is staged")
+    parser.add_argument("--staged", action=argparse.BooleanOptionalAction, default=False, help="only what is staged")
     parser.add_argument("--target", dest="target_option", default="", help=argparse.SUPPRESS)  # the earlier spelling
     args = parser.parse_args(argv)
     try:
