@@ -19,6 +19,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 from scripts_agent_export import (
+    ANTIGRAVITY_TYPES,
     CODEX_TOOL_CALLS,
     CODEX_TOOL_RESULTS,
     DIALOGUE_TOOLS,
@@ -26,6 +27,7 @@ from scripts_agent_export import (
     ExportWarning,
     Message,
     SessionError,
+    _antigravity_transcript,
     conversation_entries,
     detect_session_format,
     entries_from,
@@ -65,7 +67,12 @@ def audit(roots: list[Path], days: float) -> dict:
     main_paths = []
     started = time.monotonic()
     for root in roots:
-        for path in sorted(root.expanduser().rglob("*.jsonl")):
+        root = root.expanduser()
+        if root.name == "antigravity-cli":
+            paths = (path for session in (root / "brain").glob("*") if (path := _antigravity_transcript(session)))
+        else:
+            paths = root.rglob("*.jsonl")
+        for path in sorted(paths):
             if path.stat().st_mtime < cutoff:
                 continue
             totals["files"] += 1
@@ -86,6 +93,17 @@ def audit(roots: list[Path], days: float) -> dict:
                     if not isinstance(record, dict):
                         continue
                     kind = record.get("type")
+                    if kind in ANTIGRAVITY_TYPES and "step_index" in record:
+                        provider = "antigravity"
+                        dialogue = kind in {"USER_INPUT", "PLANNER_RESPONSE"} and (record.get("content") or record.get("media"))
+                        if dialogue or kind == "CHECKPOINT":
+                            expected_dialogue_lines.add(number)
+                        if kind == "GENERIC":
+                            expected_tool_lines[number] += 1
+                        for call in record.get("tool_calls") or []:
+                            expected_tool_lines[number] += 1
+                            if isinstance(call, dict):
+                                tool_names[f"antigravity/{call.get('name', '')}"] += 1
                     if record.get("sessionId"):
                         provider = "claude"
                     payload = record.get("payload")
@@ -201,7 +219,9 @@ def audit(roots: list[Path], days: float) -> dict:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--days", type=float, default=7)
-    parser.add_argument("roots", nargs="*", type=Path, default=[Path.home() / ".claude/projects", Path.home() / ".codex/sessions"])
+    parser.add_argument("roots", nargs="*", type=Path, default=[
+        Path.home() / ".claude/projects", Path.home() / ".codex/sessions", Path.home() / ".gemini/antigravity-cli",
+    ])
     args = parser.parse_args()
     report = audit(args.roots, args.days)
     print(json.dumps(report, ensure_ascii=False, indent=2))

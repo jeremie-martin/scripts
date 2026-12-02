@@ -1,7 +1,7 @@
 [project]
 name = "scripts-agent-export"
 version = "0.1.0"
-description = "Export visible Claude and Codex conversations from local session logs."
+description = "Export visible Claude, Codex, and Antigravity CLI conversations from local session logs."
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = ["typer>=0.12.3"]

@@ -1,6 +1,6 @@
 # agent-export
 
-Export visible Claude and Codex conversations from local session logs.
+Export visible Claude, Codex, and Antigravity CLI conversations from local session logs.
 
 ## Install and update
 
@@ -23,8 +23,10 @@ agent-export                   # choose a recent session with fzf (this director
 agent-export SESSION_ID > x.md # piped or redirected output is markdown on stdout
 ```
 
-The session ID is the one Claude and Codex print when a session closes; a `.jsonl`
-path works too. In a terminal, the transcript is saved in the current directory under
+For Claude and Codex, use the session ID printed when the session closes. For
+Antigravity CLI, use the conversation ID from `~/.gemini/antigravity-cli/brain/<id>/`
+or select the conversation by project and title in the picker. All three providers
+also accept a direct path to a JSONL transcript. In a terminal, the transcript is saved in the current directory under
 the session's start date and title, and the command reports its size in tokens.
 Re-exporting a session replaces its own file; a different session with the same
 title gets its ID appended instead of overwriting.
@@ -93,6 +95,15 @@ completed-item representations are matched by occurrence within a turn, so
 ordinary repeated replies survive. Codex forks are exported as the selected
 branch's recorded history; separate forks and subagents are not automatically
 merged. In-log rollbacks are marked, with the earlier exchanges retained.
+
+Antigravity CLI writes its transcripts in `brain/<id>/.system_generated/logs/`.
+ID lookup and the picker prefer `transcript_full.jsonl` and fall back to
+`transcript.jsonl` when only the compact copy exists. An explicit JSONL path
+exports that file. The export keeps user requests, replies, attachment references,
+and readable checkpoint summaries. It omits model thinking and injected IDE
+context. With `--include-tools`, it also includes the calls and results recorded
+in the transcript. Skipped step numbers and truncation affecting the selected
+export produce warnings and prevent a `--strict` export.
 
 Images, audio, and documents retain references or explicit embedded-attachment
 placeholders; their binary contents are not included. Some Codex compactions

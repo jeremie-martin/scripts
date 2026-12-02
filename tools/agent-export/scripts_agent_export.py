@@ -1,6 +1,6 @@
-"""Export Claude and Codex conversations, optionally including recorded tool details.
+"""Export Claude, Codex, and Antigravity conversations, optionally including recorded tool details.
 
-Both log formats become a shared stream of messages, activity, and model changes.
+Session logs become a shared stream of messages, activity, and model changes.
 Model reasoning, injected context, and bookkeeping records remain omitted.
 """
 
@@ -23,6 +23,7 @@ from enum import StrEnum
 from itertools import islice
 from pathlib import Path
 from typing import Annotated, Literal
+from urllib.parse import unquote
 
 import typer
 
@@ -32,6 +33,7 @@ class SessionFormat(StrEnum):
 
     CLAUDE = "claude"
     CODEX = "codex"
+    ANTIGRAVITY = "antigravity"
 
 
 Role = Literal["USER", "AGENT", "SUMMARY", "NOTICE", "TOOL_CALL", "TOOL_RESULT"]
@@ -77,7 +79,7 @@ class ExportWarning(UserWarning):
     """A limitation that may affect the completeness of an export."""
 
 
-DEFAULT_SESSION_ROOTS = (Path.home() / ".claude", Path.home() / ".codex")
+DEFAULT_SESSION_ROOTS = (Path.home() / ".claude", Path.home() / ".codex", Path.home() / ".gemini" / "antigravity-cli")
 
 # Codex stores injected setup context as a user-role response item. Claude
 # stores command/task plumbing as user records too. These prefixes are not
@@ -319,13 +321,15 @@ def _dialogue_result(name: str, arguments: Record, result: object) -> Message | 
     return Message("NOTICE", f"{name} result:\n{text}")
 
 
-COMMAND_TOOLS = {"Bash", "PowerShell", "exec_command", "shell", "local_shell_call"}
-EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit", "apply_patch"}
+COMMAND_TOOLS = {"Bash", "PowerShell", "exec_command", "shell", "local_shell_call", "run_command"}
+EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit", "apply_patch", "edit_file", "write_file"}
 WEB_TOOLS = {"WebFetch", "WebSearch", "web__run", "web_search", "web_search_call"}
 AGENT_TOOLS = {"Agent", "Task", "spawn_agent"}
 # Reading, waiting, and bookkeeping calls say little about what a turn did.
 QUIET_TOOLS = {
     "Read",
+    "read_file",
+    "update_steps",
     "Glob",
     "Grep",
     "LS",
@@ -743,8 +747,110 @@ def _codex_entries(path: Path, *, paths: Sequence[Path] | None = None, include_t
             yield _located(visible, record, path)
 
 
+def _antigravity_session_dir(path: Path) -> Path | None:
+    """Recognize brain/<id>/.system_generated/logs without guessing IDs from unrelated directories."""
+    if path.parent.parts[-2:] == (".system_generated", "logs") and path.parents[2].parent.name == "brain":
+        return path.parents[2]
+    return None
+
+
+def _antigravity_transcript(session: Path) -> Path | None:
+    logs = session / ".system_generated" / "logs"
+    for name in ("transcript_full.jsonl", "transcript.jsonl"):
+        if (logs / name).is_file():
+            return logs / name
+    return None
+
+
+def _antigravity_media(record: Record) -> Iterator[str]:
+    for item in record.get("media") or []:
+        media = _mapping(item)
+        kind = str(media.get("mime_type") or "file").split("/")[0]
+        reference = media.get("uri")
+        if not isinstance(reference, str) or not reference or reference.startswith("data:"):
+            reference = "embedded attachment; see source log"
+        yield f"[{kind}: {reference}]"
+
+
+def _antigravity_request(content: str) -> str:
+    # Additional metadata can include IDE context, slash command definitions, and model instructions.
+    if not content.startswith("<USER_REQUEST>"):
+        return content.strip()
+    body = content.removeprefix("<USER_REQUEST>")
+    # Match the outer boundary even if a prompt quotes the closing tag.
+    boundary = re.search(r"</USER_REQUEST>\s*(?:<ADDITIONAL_METADATA>|<USER_SETTINGS_CHANGE>|$)", body)
+    if boundary:
+        return body[:boundary.start()].strip()
+    # A compact transcript can remove the boundary entirely. Its tail may be injected context.
+    return re.split(r"</USER_REQUEST>|<ADDITIONAL_METADATA>|<USER_SETTINGS_CHANGE>|(?=<truncated \d+ bytes>)", body, maxsplit=1)[0].strip()
+
+
+def _antigravity_record(record: Record, *, include_tools: bool) -> Iterator[Entry]:
+    kind, source = record.get("type"), record.get("source")
+    content = record.get("content", "")
+    if not isinstance(content, str):
+        warnings.warn("Unsupported Antigravity content", ExportWarning, stacklevel=2)
+        content = ""
+    if kind == "USER_INPUT" and source == "USER_EXPLICIT":
+        if message := _message("USER", [_antigravity_request(content), *_antigravity_media(record)]):
+            yield message
+    elif kind == "PLANNER_RESPONSE" and source == "MODEL":
+        if model := record.get("model"):
+            yield ModelChange(str(model))
+        if message := _message("AGENT", [content, *_antigravity_media(record)]):
+            yield message
+        for call in record.get("tool_calls") or []:
+            if not isinstance(call, dict) or not isinstance(call.get("name"), str):
+                warnings.warn("Unsupported Antigravity tool call", ExportWarning, stacklevel=2)
+                continue
+            target = _mapping(call.get("args")).get("Path")
+            if use := _tool_use(call["name"], (target,) if isinstance(target, str) else ()):
+                yield use
+            if include_tools:
+                yield _tool_message(call)
+    elif kind == "GENERIC" and source == "MODEL":
+        if include_tools:
+            payload = {key: record[key] for key in ("step_index", "status", "content", "error") if key in record}
+            if record.get("media"):
+                payload["media"] = list(_antigravity_media(record))
+            yield _tool_message(payload, result=True)
+    elif kind == "CHECKPOINT" and source == "SYSTEM":
+        # The checkpoint also repeats user prompts and injects instructions for resuming.
+        summary = re.search(r"^<summary>\s*(.*?)\s*</summary>$", content, re.M | re.S)
+        yield Message("SUMMARY", summary[1]) if summary else Message("NOTICE", "Context compacted.")
+    elif (kind, source) != ("SYSTEM_MESSAGE", "SYSTEM"):
+        warnings.warn(f"Unsupported Antigravity step: {kind} ({source})", ExportWarning, stacklevel=2)
+
+
+def _antigravity_entries(path: Path, *, include_tools: bool = False) -> Iterator[Entry]:
+    expected = 0
+    for record in _records(path):
+        location = f"{path}:{record['_line']}"
+        index = record.get("step_index")
+        if isinstance(index, int):
+            if index > expected:
+                count = _plural(index - expected, "step")
+                warnings.warn(f"{location}: Antigravity transcript skips {count} before step {index}", ExportWarning, stacklevel=2)
+            expected = index + 1
+        kind = record.get("type")
+        truncated = record.get("truncated_fields") or []
+        exports_content = kind in {"USER_INPUT", "PLANNER_RESPONSE", "CHECKPOINT"} or (include_tools and kind == "GENERIC")
+        if ("content" in truncated and exports_content) or ("tool_calls" in truncated and kind == "PLANNER_RESPONSE"):
+            warnings.warn(f"{location}: truncated Antigravity {kind} record", ExportWarning, stacklevel=2)
+        for entry in _antigravity_record(record, include_tools=include_tools):
+            if isinstance(entry, Message):
+                yield replace(entry, source=str(path), line=record["_line"], timestamp=record.get("created_at"))
+            else:
+                yield entry
+
+
+ANTIGRAVITY_TYPES = {"USER_INPUT", "PLANNER_RESPONSE", "CHECKPOINT", "GENERIC", "SYSTEM_MESSAGE"}
+
+
 def _record_formats(record: Record) -> set[SessionFormat]:
     record_type = record.get("type")
+    if record_type in ANTIGRAVITY_TYPES and isinstance(record.get("step_index"), int) and "source" in record:
+        return {SessionFormat.ANTIGRAVITY}
     if record_type == "session_meta":
         payload = _mapping(record.get("payload"))
         if str(payload.get("originator", "")).startswith("codex"):
@@ -901,23 +1007,26 @@ def resolve_session(source: str, roots: Sequence[Path] = DEFAULT_SESSION_ROOTS) 
         return path.resolve()
 
     candidates: list[Path] = []
+    filename_matches: list[Path] = []
     for root in roots:
         root = root.expanduser()
         if not root.is_dir():
             continue
         try:
-            candidates.extend(root.rglob("*.jsonl"))
+            if root.name == "antigravity-cli":
+                if path.name == source and (transcript := _antigravity_transcript(root / "brain" / source)):
+                    filename_matches.append(transcript)
+            else:
+                candidates.extend(root.rglob("*.jsonl"))
         except OSError:
             continue
 
     # The normal case (Codex rollouts and current Claude sessions) puts the ID
     # in the filename. Do this cheap pass before opening any transcript: a
     # parent session ID is also copied into many Claude subagent records.
-    filename_matches = _unique_resolved(
-        candidate for candidate in candidates if candidate.is_file() and _filename_matches(candidate, source)
-    )
+    filename_matches.extend(candidate for candidate in candidates if candidate.is_file() and _filename_matches(candidate, source))
     if filename_matches:
-        matches = filename_matches
+        matches = _unique_resolved(filename_matches)
     else:
         metadata_matches = _unique_resolved(
             candidate for candidate in candidates if candidate.is_file() and _matches_session_metadata(candidate, source)
@@ -943,6 +1052,8 @@ def entries_from(path: Path, session_format: SessionFormat | None = None, *, inc
     session_format = session_format or detect_session_format(path)
     if session_format is SessionFormat.CLAUDE:
         yield from _claude_entries(path, include_tools=include_tools)
+    elif session_format is SessionFormat.ANTIGRAVITY:
+        yield from _antigravity_entries(path, include_tools=include_tools)
     else:
         yield from _codex_entries(path, include_tools=include_tools)
 
@@ -1018,6 +1129,9 @@ def conversation_entries(
         paths = [path] if single_session else codex_continuation_paths(path)
         yield from _codex_entries(path, paths=paths, include_tools=include_tools)
         return
+    if session_format is SessionFormat.ANTIGRAVITY:
+        yield from _antigravity_entries(path, include_tools=include_tools)
+        return
     paths = [path] if single_session else continuation_paths(path)
     seen: set[str] = set()
     calls: dict[str, tuple[str, Record]] = {}
@@ -1033,7 +1147,7 @@ def conversation_from(path: Path, *, single_session: bool = False) -> Iterator[M
 
 # Session metadata ---------------------------------------------------------
 
-AGENT_NAMES = {SessionFormat.CLAUDE: "Claude Code", SessionFormat.CODEX: "Codex"}
+AGENT_NAMES = {SessionFormat.CLAUDE: "Claude Code", SessionFormat.CODEX: "Codex", SessionFormat.ANTIGRAVITY: "Antigravity CLI"}
 UUID_SUFFIX = re.compile(r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$")
 
 
@@ -1175,10 +1289,40 @@ def _codex_info(path: Path) -> SessionInfo:
     return info
 
 
+def _antigravity_info(path: Path) -> SessionInfo:
+    session = _antigravity_session_dir(path)
+    info = SessionInfo(path, SessionFormat.ANTIGRAVITY, session.name if session else path.stem)
+    for record in _records(path):
+        info.started = info.started or _time(record.get("created_at"))
+        if record.get("type") == "USER_INPUT" and record.get("source") == "USER_EXPLICIT":
+            text = record.get("content")
+            info.first_prompt = _one_line(_antigravity_request(text)) if isinstance(text, str) else None
+            info.first_prompt = info.first_prompt or next(_antigravity_media(record), None)
+            if info.first_prompt:
+                break
+    if session:
+        metadata = session.parent.parent / "cache" / "conversation_metadata.json"
+        try:
+            conversations = _mapping(_json_object(metadata.read_text(encoding="utf-8")).get("conversations"))
+        except (OSError, UnicodeError):
+            return info
+        item = _mapping(conversations.get(info.id))
+        summary = _mapping(item.get("summary"))
+        info.interactive = not (item.get("is_internal") or summary.get("Internal"))
+        title = summary.get("Title")
+        info.title = title.strip() if isinstance(title, str) and title.strip() else None
+        uris = summary.get("WorkspaceURIs")
+        if isinstance(uris, list) and uris and isinstance(uris[0], str) and uris[0].startswith("file:///"):
+            info.cwd = unquote(uris[0].removeprefix("file://"))
+    return info
+
+
 def session_info(path: Path, session_format: SessionFormat | None = None) -> SessionInfo:
     """Describe a session without exporting it."""
 
     session_format = session_format or detect_session_format(path)
+    if session_format is SessionFormat.ANTIGRAVITY:
+        return _antigravity_info(path)
     return _claude_info(path) if session_format is SessionFormat.CLAUDE else _codex_info(path)
 
 
@@ -1364,6 +1508,10 @@ def recent_sessions(roots: Sequence[Path] = DEFAULT_SESSION_ROOTS, limit: int = 
         candidates = [(path, SessionFormat.CLAUDE) for path in (root / "projects").glob("*/*.jsonl")]
         if (root / "sessions").is_dir():
             candidates += [(path, SessionFormat.CODEX) for path in (root / "sessions").rglob("*.jsonl")]
+        if root.name == "antigravity-cli":
+            for session in (root / "brain").glob("*"):
+                if path := _antigravity_transcript(session):
+                    candidates.append((path, SessionFormat.ANTIGRAVITY))
         for path, session_format in candidates:
             try:
                 found.append((path.stat().st_mtime, path, session_format))
@@ -1372,7 +1520,11 @@ def recent_sessions(roots: Sequence[Path] = DEFAULT_SESSION_ROOTS, limit: int = 
     found.sort(key=lambda item: item[0], reverse=True)
     sessions = []
     for mtime, path, session_format in found[:limit]:
-        info = _claude_info(path) if session_format is SessionFormat.CLAUDE else _codex_info(path)
+        # A discovered log can disappear before the picker reads its first prompt.
+        try:
+            info = session_info(path, session_format)
+        except (OSError, SessionError):
+            continue
         if info.interactive and info.first_prompt:
             info.updated = datetime.fromtimestamp(mtime).astimezone()
             sessions.append(info)
@@ -1381,11 +1533,11 @@ def recent_sessions(roots: Sequence[Path] = DEFAULT_SESSION_ROOTS, limit: int = 
 
 def _picker_row(info: SessionInfo, here: str) -> str:
     when = info.updated.strftime("%b %d %H:%M") if info.updated else ""
-    agent = "claude" if info.format is SessionFormat.CLAUDE else "codex"
+    agent = info.format.value
     folder = "." if info.cwd == here else _home(info.cwd or "?")
     folder = folder if len(folder) <= 28 else "…" + folder[-27:]
     title = " ".join((info.title or info.first_prompt or info.id).split())
-    return f"{info.path}\t{when:<12}  {agent:<6}  {folder:<28}  {title}"
+    return f"{info.path}\t{when:<12}  {agent:<11}  {folder:<28}  {title}"
 
 
 def pick_session(roots: Sequence[Path] = DEFAULT_SESSION_ROOTS) -> Path:
@@ -1467,7 +1619,7 @@ def _shown(path: Path) -> str:
         return _home(str(path))
 
 
-app = typer.Typer(add_completion=False, help="Export the visible conversation from a Claude or Codex session.")
+app = typer.Typer(add_completion=False, help="Export the visible conversation from a Claude, Codex, or Antigravity CLI session.")
 
 
 @app.command()
