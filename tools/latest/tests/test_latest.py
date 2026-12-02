@@ -60,6 +60,13 @@ def test_directories_keep_the_spelling_given(tmp_path):
     assert paths(tmp_path, str(tmp_path / "out")) == [str(tmp_path / "out/sub/b.png")]
 
 
+def test_overlapping_roots_do_not_count_the_same_path_twice(tmp_path):
+    make(tmp_path, "build/sub/one.png", age=1)
+    make(tmp_path, "build/two.png", age=2)
+    sub = tmp_path / "build/sub"
+    assert paths(tmp_path, "png", "build", str(sub), "./build", "all") == ["build/two.png", str(sub / "one.png")]
+
+
 def test_known_type_wins_over_directory_unless_written_as_path(tmp_path):
     make(tmp_path, "png/notes.txt", age=1)
     make(tmp_path, "csv/notes.txt", age=1)
@@ -119,6 +126,12 @@ def test_gitignored_files_are_listed(tmp_path):
     assert paths(tmp_path) == ["build/render.png"]
 
 
+def test_cpp_extensions_are_always_code(tmp_path):
+    for ext in load().KINDS["cpp"]:
+        make(tmp_path, f"parser.{ext}")
+    assert paths(tmp_path, "cpp", "all") == paths(tmp_path, "code", "all")
+
+
 def test_new_kinds(tmp_path):
     for age, name in enumerate(["a.cpp", "b.hpp", "c.py", "d.pdf", "e.md", "f.png"]):
         make(tmp_path, name, age=age)
@@ -127,18 +140,22 @@ def test_new_kinds(tmp_path):
     assert paths(tmp_path, "doc") == ["e.md", "d.pdf"]
 
 
-def test_ctrl_c_shows_what_was_found(tmp_path, monkeypatch, capsys):
+def test_interrupt_keeps_shallow_results_across_roots(tmp_path, monkeypatch, capsys):
+    make(tmp_path, "first/sub/deep.png")
+    make(tmp_path, "second/top.png")
+    monkeypatch.chdir(tmp_path)
     module = load()
+    scandir = os.scandir
 
-    def scan(*_):
-        yield NOW - 60, "first.png", 1
-        yield NOW, "second.png", 1
-        raise KeyboardInterrupt
+    def interrupted(path):
+        if path == "first/sub":
+            raise KeyboardInterrupt
+        return scandir(path)
 
-    monkeypatch.setattr(module, "scan", scan)
-    assert module.main(["png"]) == 130
+    monkeypatch.setattr(module.os, "scandir", interrupted)
+    assert module.main(["png", "first", "second"]) == 130
     out, err = capsys.readouterr()
-    assert out == "first.png\nsecond.png\n"
+    assert out == "second/top.png\n"
     assert "stopped" in err
 
 

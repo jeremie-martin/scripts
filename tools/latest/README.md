@@ -34,7 +34,7 @@ latest video ~/renders all  # every video, newest last
 In a terminal each line shows age, modification date, size and path, with the
 newest file last, next to the prompt. A first line says how many older files
 matched but are not shown. In a pipe the output is bare paths in the same
-order, one per line, so it composes directly:
+order, one per line. A filename containing a newline spans multiple lines. For example:
 
 ```sh
 mpv "$(latest video 1)"
@@ -49,7 +49,8 @@ everything. Files ignored by Git are listed like any other, since build outputs
 and renders are usually what you are looking for. Directory symlinks are not
 followed.
 
-Shallow folders are searched first. Ctrl-C stops a long search and shows the
+The search visits all named roots before their subfolders, then visits each deeper level in turn.
+Overlapping roots count each path once. Ctrl-C stops a long search and shows the
 newest files found so far; the exit status is then 130.
 
 A word is read as a count, an age, a known file type, an existing directory,

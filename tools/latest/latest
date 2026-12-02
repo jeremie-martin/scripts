@@ -38,10 +38,11 @@ KINDS = {
     "image": "png jpg jpeg webp gif bmp tif tiff avif heic jxl svg exr",
     "audio": "wav mp3 flac ogg opus m4a aac",
     "cpp": "c cc cpp cxx h hh hpp hxx ipp inl",
-    "code": "py c cc cpp cxx h hh hpp rs go js mjs ts jsx tsx java kt swift rb sh zsh lua zig cs php sql",
+    "code": "py rs go js mjs ts jsx tsx java kt swift rb sh zsh lua zig cs php sql",
     "doc": "pdf md txt rst doc docx odt rtf tex",
 }
 KINDS = {kind: frozenset(exts.split()) for kind, exts in KINDS.items()}
+KINDS["code"] |= KINDS["cpp"]
 ALIASES = {
     "vid": "video", "videos": "video", "img": "image", "images": "image",
     "c++": "cpp", "docs": "doc",
@@ -99,16 +100,22 @@ class Query:
         return text
 
 
-def scan(root, exts, everything, cutoff):
-    """Yield (mtime, path, size) for matching files below root, shallow folders first.
+def scan(roots, exts, everything, cutoff):
+    """Yield (mtime, path, size) for matching files across all roots, shallow folders first.
 
     Only matching names are stat'ed. Hidden entries and SKIPPED_DIRS are left out unless
     everything is set; a root given directly is always searched.
     """
-    queue = deque([root])
+    # Seed every explicit root exactly once, retaining its requested spelling.
+    # Descents can overlap only at another root, since we never follow directory symlinks.
+    named = {}
+    for root in roots:
+        named.setdefault(os.path.normcase(os.path.realpath(root)), root)
+    queue = deque(named.items())
     while queue:
+        parent, directory = queue.popleft()
         try:
-            entries = os.scandir(queue.popleft())
+            entries = os.scandir(directory)
         except OSError:
             continue
         with entries:
@@ -119,7 +126,9 @@ def scan(root, exts, everything, cutoff):
                 try:
                     if entry.is_dir(follow_symlinks=False):
                         if everything or name not in SKIPPED_DIRS:
-                            queue.append(entry.path)
+                            child = os.path.join(parent, os.path.normcase(name))
+                            if child not in named:
+                                queue.append((child, entry.path))
                         continue
                     if exts:
                         _, dot, ext = name.rpartition(".")
@@ -200,9 +209,7 @@ def main(argv=None):
     cutoff = now - query.within[1] if query.within else float("-inf")
     found, interrupted = [], False
     try:
-        for root in query.roots:
-            for match in scan(root, query.exts, args.everything, cutoff):
-                found.append(match)
+        found.extend(scan(query.roots, query.exts, args.everything, cutoff))
     except KeyboardInterrupt:
         interrupted = True
     if not found:
