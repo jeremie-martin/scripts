@@ -1099,7 +1099,7 @@ def codex_continuation_paths(path: Path, candidates: Iterable[Path] | None = Non
     siblings = [p for p in files if session_id in p.name and _filename_matches(p, session_id)]
     paths = _codex_segment_order(_unique_resolved([path, *siblings]), session_id)
     if not paths:
-        raise SessionError("Ambiguous Codex continuation files; use --single-session to export one file.")
+        raise SessionError("Ambiguous Codex continuation files; use --single-file to export one file.")
     return paths
 
 
@@ -1258,24 +1258,24 @@ def continuation_paths(path: Path) -> list[Path]:
     def next_id(links: dict[str, set[str]], current: str) -> str | None:
         targets = links.get(current, set())
         if len(targets) > 1:
-            raise SessionError("Ambiguous continuation links; use --single-session to export one file.")
+            raise SessionError("Ambiguous continuation links; use --single-file to export one file.")
         return next(iter(targets), None)
 
     start = path.stem
     visited = set()
     while start in predecessors:
         if start in visited:
-            raise SessionError("Cyclic continuation links; use --single-session.")
+            raise SessionError("Cyclic continuation links; use --single-file.")
         visited.add(start)
         start = next_id(predecessors, start)
     paths = []
     visited.clear()
     while start:
         if start in visited:
-            raise SessionError("Cyclic continuation links; use --single-session.")
+            raise SessionError("Cyclic continuation links; use --single-file.")
         visited.add(start)
         if Path(start).name != start or "\\" in start or start in {".", ".."}:
-            raise SessionError("Invalid linked session ID; use --single-session.")
+            raise SessionError("Invalid linked session ID; use --single-file.")
         candidate = path if start == path.stem else path.parent / f"{start}.jsonl"
         if candidate.is_file():
             paths.append(candidate)
@@ -1337,6 +1337,7 @@ class SessionInfo:
     updated: datetime | None = None
     first_prompt: str | None = None
     interactive: bool = True
+    last_path: Path | None = None
 
 
 def _json_object(line: str) -> Record:
@@ -1678,8 +1679,8 @@ def render(entries: Iterable[Entry], output_format: str = "markdown", *, info: S
 RECENT_LIMIT = 300
 
 
-def recent_sessions(roots: Sequence[Path] = DEFAULT_SESSION_ROOTS, limit: int = RECENT_LIMIT) -> list[SessionInfo]:
-    """Interactive sessions with at least one prompt, most recently active first."""
+def _interactive_sessions(roots: Sequence[Path], limit: int | None = None) -> Iterator[SessionInfo]:
+    """Iterate by last activity, optionally bounding the number of files inspected."""
 
     found: list[tuple[float, Path, SessionFormat]] = []
     for root in roots:
@@ -1697,11 +1698,15 @@ def recent_sessions(roots: Sequence[Path] = DEFAULT_SESSION_ROOTS, limit: int = 
             except OSError:
                 continue
     found.sort(key=lambda item: item[0], reverse=True)
-    sessions = []
     selected: set[Path] = set()
     codex_files = [path for _, path, fmt in found if fmt == SessionFormat.CODEX]
     for root in roots:
         codex_files.extend((root.expanduser() / "archived_sessions").rglob("*.jsonl"))
+    # Index standard rollout names once. --last can search well beyond the picker window.
+    by_thread: dict[str, list[Path]] = {}
+    for file in codex_files:
+        if thread_id := UUID_SUFFIX.search(file.stem.partition("_")[0]):
+            by_thread.setdefault(thread_id[1], []).append(file)
     read_index = cache(_session_index)
     for mtime, path, session_format in found[:limit]:
         if path in selected:
@@ -1711,9 +1716,12 @@ def recent_sessions(roots: Sequence[Path] = DEFAULT_SESSION_ROOTS, limit: int = 
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", ExportWarning)
                 if session_format == SessionFormat.CODEX:
-                    thread = codex_continuation_paths(path, codex_files)
+                    thread_id = UUID_SUFFIX.search(path.stem.partition("_")[0])
+                    candidates = by_thread[thread_id[1]] if thread_id else codex_files
+                    thread = codex_continuation_paths(path, candidates)
                     selected.update(thread)
                     info = session_info(thread[0], session_format, read_index=read_index)
+                    info.last_path = thread[-1]
                     for segment in thread[1:]:
                         if info.first_prompt or not info.interactive:
                             break
@@ -1724,37 +1732,102 @@ def recent_sessions(roots: Sequence[Path] = DEFAULT_SESSION_ROOTS, limit: int = 
             continue
         if info.interactive and info.first_prompt:
             info.updated = datetime.fromtimestamp(mtime).astimezone()
-            sessions.append(info)
-    return sessions
+            yield info
+
+
+def recent_sessions(roots: Sequence[Path] = DEFAULT_SESSION_ROOTS, limit: int = RECENT_LIMIT) -> list[SessionInfo]:
+    return list(_interactive_sessions(roots, limit))
+
+
+def _project(directory: str) -> Path:
+    path = Path(directory).resolve()
+    for parent in (path, *path.parents):
+        git = parent / ".git"
+        if git.is_file() or (git / "HEAD").is_file():
+            return parent
+    return path
+
+
+def last_session(roots: Sequence[Path] = DEFAULT_SESSION_ROOTS) -> Path:
+    here = _project(os.getcwd())
+    for info in _interactive_sessions(roots):
+        if info.cwd and Path(info.cwd).is_absolute() and _project(info.cwd) == here:
+            return info.last_path or info.path
+    raise SessionError(f"No interactive session found for {here}. Run agent-export to browse recent sessions.")
+
+
+PREVIEW_BYTES = 128 * 1024
+
+
+def _preview_messages(data: bytes, fmt: SessionFormat) -> Iterator[Message]:
+    calls = {}
+    for raw in data.splitlines():
+        record = _json_object(raw.decode("utf-8", "replace"))
+        if not record:
+            continue
+        if fmt == SessionFormat.CODEX:
+            yield from (message for _, message in _codex_representations(_codex_record(record)))
+        elif fmt == SessionFormat.CLAUDE:
+            yield from (m for m in _claude_record(record, calls) if isinstance(m, Message))
+        else:
+            entries = _antigravity_record(record, "preview", include_tools=False, activity=False, models=False)
+            yield from (m for m in entries if isinstance(m, Message))
+
+
+def _preview(first: str, last: str, provider: str) -> None:
+    """Sample complete records at the edges without exporting the whole conversation."""
+    try:
+        with Path(first).open("rb") as handle:
+            start = handle.read(PREVIEW_BYTES)
+        with Path(last).open("rb") as handle:
+            size = handle.seek(0, os.SEEK_END)
+            handle.seek(max(0, size - PREVIEW_BYTES))
+            end = handle.read(PREVIEW_BYTES)
+        fmt = SessionFormat(provider)
+        with warnings.catch_warnings(record=True) as caught:
+            opening = next((m for m in _preview_messages(start, fmt) if m.role == "USER"), None)
+            closing = next((m for m in reversed(list(_preview_messages(end, fmt))) if m.role in {"USER", "AGENT"}), None)
+        if opening:
+            print("## First prompt\n\n" + opening.text[:1600])
+        if closing and closing != opening:
+            print(f"\n## Latest {closing.role.lower()} message\n\n" + closing.text[-2400:])
+        if not opening and not closing:
+            print("No visible messages in the preview sample. Press Enter to export the full conversation.")
+        if caught:
+            print("\nSome records in this preview could not be read.")
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        print(f"Preview unavailable: {exc}")
 
 
 def _picker_row(info: SessionInfo, here: str) -> str:
     when = info.updated.strftime("%b %d %H:%M") if info.updated else ""
-    agent = info.format.value
     folder = "." if info.cwd and Path(info.cwd) == Path(here) else _home(info.cwd or "?")
     folder = folder if len(folder) <= 28 else "…" + folder[-27:]
     title = " ".join((info.title or info.first_prompt or info.id).split())
-    return f"{info.path}\t{when:<12}  {agent:<11}  {folder:<28}  {title}"
+    label = f"{when:<12}  │ {info.format.value:<11} │  {folder:<28}  {title}"
+    return f"{info.path}\t{label}\t{info.last_path or info.path}\t{info.format.value}"
 
 
 def pick_session(roots: Sequence[Path] = DEFAULT_SESSION_ROOTS) -> Path:
-    """Let the user choose a recent session with fzf; sessions from this directory come first."""
+    """Show recent sessions in fzf with the current project first."""
 
     fzf = shutil.which("fzf")
     if not fzf:
         raise SessionError("Pass a session ID or JSONL path, or install fzf to choose from recent sessions.")
     here = os.getcwd()
-    sessions = sorted(recent_sessions(roots), key=lambda info: not _within(info.cwd, here))
+    project = _project(here)
+    sessions = sorted(recent_sessions(roots), key=lambda info: not info.cwd or _project(info.cwd) != project)
     if not sessions:
         raise SessionError("No recent sessions found.")
-    preview = f"{shlex.quote(sys.executable)} -m scripts_agent_export {{1}} -o - 2>/dev/null"
+    script = "from scripts_agent_export import _preview; import sys; _preview(*sys.argv[1:])"
+    preview = f"{shlex.quote(sys.executable)} -c {shlex.quote(script)} {{1}} {{3}} {{4}} 2>&1"
     if shutil.which("bat"):
         preview += " | bat --language=markdown --color=always --style=plain --paging=never"
     result = subprocess.run(
         [
             fzf,
             "--delimiter=\t",
-            "--with-nth=2..",
+            "--with-nth=2",
             "--tiebreak=index",
             "--layout=reverse",
             "--prompt=session> ",
@@ -1855,37 +1928,42 @@ def _shown(path: Path) -> str:
         return _home(str(path))
 
 
-app = typer.Typer(add_completion=False, help="Export the visible conversation from a Claude, Codex, or Antigravity CLI session.")
+app = typer.Typer(add_completion=False, rich_markup_mode=None, context_settings={"help_option_names": ["-h", "--help"]})
 
 
-@app.command()
+@app.command(epilog="Saves DATE-TITLE.md here, or writes to stdout when piped. The output filename sets the default format.")
 def export(
-    source: Annotated[
-        str | None, typer.Argument(help="Session ID or JSONL path. Omit it to choose a recent session with fzf.", show_default=False)
-    ] = None,
+    source: Annotated[str | None, typer.Argument(metavar="SESSION", help="Session ID or JSONL path.", show_default=False)] = None,
+    last: Annotated[bool, typer.Option("--last", help="Use the latest interactive session in this project.")] = False,
     output: Annotated[
-        str | None,
-        typer.Option(
-            "--output",
-            "-o",
-            help="File or directory to write, or '-' for stdout. Default: DATE-TITLE.md here, or stdout when piped.",
-            show_default=False,
-        ),
+        str | None, typer.Option("--output", "-o", metavar="PATH", help="File, existing directory, or '-' for stdout.", show_default=False)
     ] = None,
     output_format: Annotated[
-        str | None,
-        typer.Option(
-            "--format", help="markdown, text, or json (per-message, with source locations). Default: from -o's extension, else markdown."
-        ),
+        str | None, typer.Option("--format", "-f", metavar="FORMAT", help="markdown, text, or json.", show_default=False)
     ] = None,
-    activity: Annotated[bool, typer.Option(help="End each agent turn with a one-line summary of its tool use.")] = True,
-    include_tools: Annotated[bool, typer.Option("--include-tools", help="Include recorded tool calls, arguments, and results.")] = False,
-    single_session: Annotated[
-        bool, typer.Option(help="Export only this file, without joining Claude continuations or Codex resumes.")
-    ] = False,
-    strict: Annotated[bool, typer.Option(help="Fail without producing an export if completeness warnings occur.")] = False,
+    tools: Annotated[
+        str | None, typer.Option("--tools", metavar="MODE", help="none, summary (default), or full calls and results.", show_default=False)
+    ] = None,
+    single_file: Annotated[bool, typer.Option("--single-file", help="Export just the selected log.")] = False,
+    strict: Annotated[bool, typer.Option("--strict", help="Cancel on completeness warnings.")] = False,
+    activity: Annotated[bool | None, typer.Option("--activity/--no-activity", hidden=True)] = None,
+    include_tools: Annotated[bool, typer.Option("--include-tools", hidden=True)] = False,
+    single_session: Annotated[bool, typer.Option("--single-session/--no-single-session", hidden=True)] = False,
+    no_strict: Annotated[bool, typer.Option("--no-strict", hidden=True)] = False,
 ) -> None:
-    """Export a session's prompts, replies, questions, answers, plans, and summaries as a readable transcript."""
+    """Export a Claude, Codex or Antigravity conversation. Omit SESSION to browse recent sessions."""
+    if last and source is not None:
+        raise typer.BadParameter("Choose either SESSION or --last.", param_hint="--last")
+    if tools is not None:
+        if tools not in {"none", "summary", "full"}:
+            raise typer.BadParameter("Choose none, summary, or full.", param_hint="--tools")
+        if activity is not None or include_tools:
+            raise typer.BadParameter("Choose --tools or the older activity and tool flags.", param_hint="--tools")
+        include_tools = tools == "full"
+        activity = tools == "summary"
+    activity = activity is not False
+    single_session = single_file or single_session
+    strict = strict and not no_strict
     if output_format not in {None, *FORMAT_SUFFIXES}:
         raise typer.BadParameter("Choose markdown, text, or json", param_hint="--format")
     try:
@@ -1894,7 +1972,8 @@ def export(
         if explicit and not auto_name:
             output_format = output_format or SUFFIX_FORMATS.get(explicit.suffix.lower())
         output_format = output_format or "markdown"
-        path = pick_session() if source is None else resolve_session(source.strip())
+        choose = last_session if last else pick_session
+        path = resolve_session(source.strip()) if source is not None else choose()
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always", ExportWarning)
             session_format = detect_session_format(path)
@@ -1934,7 +2013,13 @@ def export(
             return
         tokens = len(text) // 4
         size = f"{tokens / 1000:.0f}k" if tokens >= 1000 else str(tokens)
-        typer.echo(f"Saved {_shown(destination)} ({_plural(len(messages), 'message')}, ≈{size} tokens)", err=True)
+        logs = len({m.source for m in messages if m.source}) or 1
+        roles = Counter(m.role for m in messages)
+        replies = "1 reply" if roles["AGENT"] == 1 else f"{roles['AGENT']} replies"
+        details = " · ".join((
+            AGENT_NAMES[session_format], _plural(logs, "log"), _plural(roles["USER"], "prompt"), replies, f"≈{size} tokens",
+        ))
+        typer.echo(f"Saved {_shown(destination)}\n{details}", err=True)
     except (SessionError, OSError) as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(1) from exc

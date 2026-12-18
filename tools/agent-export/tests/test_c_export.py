@@ -919,7 +919,7 @@ def test_cli_saves_dated_titled_markdown_when_run_in_a_terminal(tmp_path: Path, 
     result = runner.invoke(app, [str(first)])
     assert result.exit_code == 0, result.stderr
     assert expected.is_file()
-    assert f"Saved {expected.name} (1 message" in result.stderr
+    assert f"Saved {expected.name}\nClaude Code · 1 log · 1 prompt · 0 replies · ≈" in result.stderr
     assert runner.invoke(app, [str(first)]).exit_code == 0  # Re-export replaces its own file.
     assert runner.invoke(app, [str(second)]).exit_code == 0  # Another session never does.
     assert {path.name for path in out.iterdir()} == {expected.name, f"{date}-review-prompt-add-v2-bbbbbbbb.md"}
@@ -1490,3 +1490,108 @@ def test_codex_mixed_roles_stay_separate_in_export_and_picker(tmp_path: Path) ->
     ]
     assert recent_sessions([tmp_path])[0].first_prompt == "Actual prompt"
     assert CliRunner().invoke(app, [str(path), "--strict"]).exit_code == 0
+
+
+def test_help_shows_the_primary_interface() -> None:
+    result = CliRunner().invoke(app, ["-h"])
+    assert result.exit_code == 0
+    for option in ("[SESSION]", "--last", "-f", "--tools", "--single-file", "--strict"):
+        assert option in result.stdout
+    for option in ("--include-tools", "--no-activity", "--single-session", "--no-strict", "<bool>"):
+        assert option not in result.stdout
+
+
+@pytest.mark.parametrize(("mode", "old"), [("none", ["--no-activity"]), ("summary", []), ("full", ["--include-tools", "--no-activity"])])
+def test_tools_modes_match_existing_commands(tmp_path: Path, mode: str, old: list[str]) -> None:
+    path = write_jsonl(tmp_path / "session.jsonl", [
+        response("message", role="user", content="Hello"),
+        response("function_call", name="shell", call_id="s", arguments="details"),
+        response("function_call_output", call_id="s", output="result"),
+        response("message", role="assistant", content="Done"),
+    ])
+    runner = CliRunner()
+    args = [str(path), "-f", "text", "-o", "-"]
+    result = runner.invoke(app, [*args, "--tools", mode])
+    assert result.exit_code == 0
+    assert result.stdout == runner.invoke(app, [*args, *old]).stdout
+    assert ("Tool activity:" in result.stdout) == (mode == "summary")
+    assert ("details" in result.stdout) == (mode == "full")
+
+
+@pytest.mark.parametrize("args", [["--last", "id"], ["--tools", "all"], ["--tools", "none", "--include-tools"]])
+def test_invalid_options_fail_before_selecting_a_session(args: list[str]) -> None:
+    result = CliRunner().invoke(app, args)
+    assert result.exit_code == 2 and "Error:" in result.stderr
+
+
+def test_last_stays_in_current_git_project_and_skips_unattended_runs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    project = tmp_path / "project"
+    (project / "src").mkdir(parents=True)
+    (project / ".git").mkdir()
+    (project / ".git/HEAD").write_text("ref: refs/heads/main\n")
+    nested = project / "nested"
+    nested.mkdir()
+    (nested / ".git").write_text("gitdir: ../.git/worktrees/nested\n")
+    monkeypatch.chdir(project / "src")
+    logs = Path.home() / ".codex/sessions"
+    for i, (name, cwd, source) in enumerate([
+        ("older", project, "cli"), ("latest", project, "cli"), ("unrelated", nested, "cli"),
+        ("auto", project, "exec"), ("child", project, {"subagent": {}}),
+    ], 1):
+        path = paginated(logs / f"rollout-a-{name}.jsonl", name, i, response("message", role="user", content=name),
+                         cwd=str(cwd), source=source)
+        scripts_agent_export.os.utime(path, (i, i))
+    result = CliRunner().invoke(app, ["--last", "-f", "json"])
+    assert result.exit_code == 0
+    assert [m["text"] for m in json.loads(result.stdout)] == ["latest"]
+    monkeypatch.chdir(tmp_path)
+    result = CliRunner().invoke(app, ["--last"])
+    assert result.exit_code == 1 and not result.stdout
+    assert "No interactive session" in result.stderr
+
+
+def test_single_file_and_save_summary(tmp_path: Path) -> None:
+    prompt = response("message", role="user", content="Ask")
+    paginated(tmp_path / "rollout-a-thread.jsonl", "thread", 1, prompt)
+    last = paginated(tmp_path / "rollout-b-thread_next.jsonl", "thread", 2, response("message", role="assistant", content="Done"),
+                     history_base={"thread_id": "thread"})
+    runner = CliRunner()
+    result = runner.invoke(app, [str(last), "-o", str(tmp_path / "out.json")])
+    assert result.exit_code == 0 and not result.stdout
+    assert "Codex · 2 logs · 1 prompt · 1 reply" in result.stderr
+    result = runner.invoke(app, [str(last), "--single-file", "-f", "json"])
+    assert result.exit_code == 0
+    assert [m["text"] for m in json.loads(result.stdout)] == ["Done"]
+
+
+def test_picker_preview_samples_edges_and_reports_failures(tmp_path: Path, capsys: pytest.CaptureFixture) -> None:
+    start = write_jsonl(tmp_path / "first.jsonl", [response("message", role="user", content="Opening question")])
+    end = write_jsonl(tmp_path / "last.jsonl", [
+        response("message", role="user", content="Outside sample"),
+        response("reasoning", content="private" * scripts_agent_export.PREVIEW_BYTES),
+        response("message", role="assistant", content="Closing reply"),
+    ])
+    scripts_agent_export._preview(str(start), str(end), "codex")
+    preview = capsys.readouterr().out
+    assert "Opening question" in preview and "Closing reply" in preview
+    assert "Outside sample" not in preview and "private" not in preview
+    scripts_agent_export._preview(str(start), str(tmp_path / "gone"), "codex")
+    assert "Preview unavailable" in capsys.readouterr().out
+
+
+def test_last_searches_past_picker_limit_and_selects_latest_segment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    root = Path.home() / ".codex/sessions"
+    thread = "00000001-1234-1234-1234-123456789012"
+    first = paginated(root / f"rollout-a-{thread}.jsonl", thread, 1, response("message", role="user", content="Original"),
+                      cwd=str(tmp_path))
+    last = paginated(root / f"rollout-b-{thread}_second.jsonl", thread, 2, response("message", role="assistant", content="Latest"),
+                     cwd=str(tmp_path), history_base=checkpoint(first, thread))
+    for i in range(scripts_agent_export.RECENT_LIMIT):
+        other = f"{i:08x}-abcd-abcd-abcd-123456789012"
+        path = paginated(root / f"rollout-a-{other}.jsonl", other, 3, response("message", role="user", content="Other"),
+                         cwd=str(tmp_path / "elsewhere"))
+        scripts_agent_export.os.utime(path, (2000000000, 2000000000))
+    result = CliRunner().invoke(app, ["--last", "--single-file", "-f", "json"])
+    assert result.exit_code == 0
+    assert [(m["source"], m["text"]) for m in json.loads(result.stdout)] == [(str(last), "Latest")]
