@@ -16,14 +16,14 @@ import subprocess
 import sys
 import unicodedata
 import warnings
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import suppress
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from enum import StrEnum
 from functools import cache
-from itertools import count, islice
+from itertools import count, groupby, islice
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Annotated, Literal
@@ -97,6 +97,7 @@ INTERNAL_PREFIXES = (
     "<multi_agent_mode>",
     "<permissions instructions>",
     "<plugins_instructions>",
+    "<recommended_plugins>",
     "<skills_instructions>",
     "<system>",
     "<task-notification>",
@@ -111,7 +112,7 @@ def _rewrite_key(line: str) -> tuple[str, str] | None:
     return (ordinal[1], item[1]) if ordinal and item else None
 
 
-def _records(path: Path) -> Iterator[Record]:
+def _records(path: Path, *, end: int | None = None) -> Iterator[Record]:
     """Yield valid JSON objects from a JSONL file, ignoring broken lines.
 
     Codex sometimes leaves a partial write behind and then writes the same record
@@ -119,14 +120,17 @@ def _records(path: Path) -> Iterator[Record]:
     """
 
     try:
-        handle = path.open(encoding="utf-8", errors="replace")
+        handle = path.open("rb")
     except OSError as exc:
         raise SessionError(f"Could not read session file {path}: {exc}") from exc
 
     fragments: dict[tuple[str, str], str] = {}
     complete: set[tuple[str, str]] = set()
     with handle:
-        for number, line in enumerate(handle, 1):
+        for number, raw in enumerate(handle, 1):
+            if end is not None and handle.tell() > end:
+                break
+            line = raw.decode("utf-8", errors="replace")
             if not line.strip():
                 continue
             try:
@@ -234,6 +238,8 @@ def _visible_parts(content: object, *, user: bool = False, human: bool = False) 
                         break
             if text.strip():
                 yield text
+        elif kind == "skill" and isinstance(block.get("name"), str):
+            yield "$" + block["name"]
         elif kind in {
             "image",
             "input_image",
@@ -392,6 +398,8 @@ def _codex_tool_uses(payload: Record) -> Iterator[ToolUse]:
     kind = payload.get("type")
     if kind == "local_shell_call":
         yield ToolUse("command", "local_shell_call")
+    elif kind == "tool_search_call":
+        yield ToolUse("other", kind)
     elif kind == "web_search_call":
         yield ToolUse("web", "web_search_call")
     elif kind in {"function_call", "custom_tool_call"}:
@@ -408,17 +416,20 @@ def _codex_tool_uses(payload: Record) -> Iterator[ToolUse]:
                 yield use
 
 
-CODEX_TOOL_CALLS = {"function_call", "custom_tool_call", "local_shell_call", "web_search_call"}
-CODEX_TOOL_RESULTS = {"function_call_output", "custom_tool_call_output", "local_shell_call_output"}
+CODEX_TOOL_CALLS = {"function_call", "custom_tool_call", "local_shell_call", "web_search_call", "tool_search_call"}
+CODEX_TOOL_RESULTS = {"function_call_output", "custom_tool_call_output", "local_shell_call_output", "tool_search_output"}
 CODEX_KNOWN_RESPONSES = CODEX_TOOL_CALLS | CODEX_TOOL_RESULTS | {
     "message",
     "agent_message",
     "reasoning",
     "compaction",
+    "ghost_snapshot",
     "additional_tools",  # Tool definitions, rather than invocations.
     "configuration_update",  # Model and effort come from turn_context.
 }
-CODEX_TOOL_ITEMS = {"CommandExecution", "FileChange", "McpToolCall", "WebSearch", "ImageView", "SubAgentActivity", "Extension"}
+CODEX_TOOL_ITEMS = {
+    "CommandExecution", "FileChange", "McpToolCall", "WebSearch", "ImageView", "SubAgentActivity", "CollabAgentToolCall", "Extension",
+}
 CODEX_MESSAGE_ITEMS = {"UserMessage", "AgentMessage", "Plan", "ExitedReviewMode"}
 CODEX_INTERNAL_ITEMS = {"Reasoning", "ContextCompaction", "EnteredReviewMode"}
 TOOL_ROLES = {"TOOL_CALL", "TOOL_RESULT"}
@@ -549,62 +560,94 @@ def _claude_entries(
                 yield _located(entry, record, path) if isinstance(entry, Message) else entry
 
 
-def _codex_message(payload: Record) -> Message | None:
+def _codex_user_input(text: str) -> Message:
+    """A user-role item is input to the model, not necessarily a human turn."""
+    envelope = re.fullmatch(r"<(\w+)>(.*?)</\1>", text, re.S)
+    if not envelope:
+        return Message("USER", text)
+    tag, body = envelope[1], envelope[2].strip()
+    if tag == "turn_aborted":
+        return Message("NOTICE", "Turn interrupted")
+    if tag == "subagent_notification":
+        notification = _mapping(_decoded(body))
+        if "status" in notification:
+            status = notification["status"]
+            if isinstance(status, dict) and len(status) == 1:
+                state, result = next(iter(status.items()))
+                return Message("NOTICE", f"Subagent {state}\n\n{_display(result)}")
+            return Message("NOTICE", "Subagent update: " + _display(status))
+    if tag == "user_action" and (action := re.search(r"<action>(.*?)</action>\s*<results>(.*)</results>", body, re.S)):
+        return Message("NOTICE", f"User action: {action[1].strip()}\n\n{action[2].strip()}")
+    if tag == "goal_context":
+        goal = re.search(r"<objective>(.*?)</objective>", body, re.S)
+        return Message("NOTICE", "Current goal: " + (goal[1].strip() if goal else body))
+    if tag == "skill" and (name := re.match(r"<name>([^<>]+)</name>\s*<path>", body)):
+        return Message("USER", "$" + name[1].strip())
+    if tag == "send_user_message_question_reply":
+        answers = _decoded(body)
+        if isinstance(answers, list) and answers and all(isinstance(a, dict) and "answer" in a for a in answers):
+            return Message("USER", "\n\n".join(f"{a.get('question', 'Answer')}\n{_display(a['answer'])}" for a in answers))
+    return Message("USER", text)
+
+
+def _codex_messages(payload: Record) -> Iterator[Message]:
     role = payload.get("role")
     if role not in {"user", "assistant"} or payload.get("phase") == "analysis" or payload.get("channel") == "analysis":
-        return None
-    message = _message("USER" if role == "user" else "AGENT", _visible_parts(payload.get("content"), user=role == "user"))
-    if message and role == "user":
-        reply = re.fullmatch(r"<send_user_message_question_reply>\s*(.*?)\s*</send_user_message_question_reply>", message.text, re.S)
-        answers = _decoded(reply[1]) if reply else None
-        if isinstance(answers, list) and answers and all(isinstance(a, dict) and "answer" in a for a in answers):
-            message = replace(message, text="\n\n".join(f"{a.get('question', 'Answer')}\n{_display(a['answer'])}" for a in answers))
-    if message and role == "assistant":
-        plan = re.fullmatch(r"\s*<proposed_plan>\s*(.*?)\s*</proposed_plan>\s*", message.text, re.S)
-        if plan:
-            message = replace(message, text=plan[1])
-    return message
+        return
+    parts = _visible_parts(payload.get("content"), user=role == "user")
+    if role == "user":
+        # Classify blocks before joining them. A notice and a prompt may share a record.
+        inputs = (_codex_user_input(text.strip()) for text in parts if text.strip())
+        for speaker, group in groupby(inputs, key=lambda message: message.role):
+            if speaker == "NOTICE":
+                yield from group
+            else:
+                yield Message(speaker, "\n\n".join(m.text for m in group))
+    elif message := _message("AGENT", parts):
+        plan = re.fullmatch(r"<proposed_plan>\s*(.*?)\s*</proposed_plan>", message.text, re.S)
+        yield replace(message, text=plan[1]) if plan else message
 
 
-def _codex_representation(record: Record) -> tuple[int, Message] | None:
+def _codex_representations(record: Record) -> Iterator[tuple[int, Message]]:
+    """Lower numbers win when multiple records describe the same occurrence."""
     payload = _mapping(record.get("payload"))
     kind = payload.get("type")
-    message = None
-    lane = 0
     if record.get("type") == "response_item" and kind == "message":
-        message = _codex_message(payload)
-    elif record.get("type") == "event_msg":
-        lane = 1
-        if kind in {"user_message", "agent_message"}:
-            message = _codex_message(
-                {
-                    "role": "user" if kind == "user_message" else "assistant",
-                    "phase": payload.get("phase"),
-                    "content": payload.get("message"),
-                }
-            )
-            if kind == "user_message":
-                attachments = [f"[local_image: {p}]" for p in payload.get("local_images", [])]
-                attachments += ["[input_image: embedded attachment; see source log]" for _ in payload.get("images", [])]
-                attachments += [f"[audio: {p}]" for p in payload.get("local_audio", [])]
-                if attachments:
-                    message = _message("USER", ([message.text] if message else []) + attachments)
-        elif kind == "item_completed":
-            lane = 2
-            item = _mapping(payload.get("item"))
-            if item.get("type") in {"UserMessage", "AgentMessage"}:
-                message = _codex_message({**item, "role": "user" if item["type"] == "UserMessage" else "assistant"})
-            elif item.get("type") == "Plan":
-                message = _message("AGENT", [str(item.get("text", ""))])
-            elif item.get("type") == "ExitedReviewMode":
-                message = _message("AGENT", [_display(item.get("review_output"))])
-        elif kind == "task_complete" and payload.get("last_agent_message"):
-            lane = 3
-            message = _message("AGENT", [str(payload["last_agent_message"])])
-    return (lane, message) if message else None
+        for message in _codex_messages(payload):
+            yield 1, message
+    if record.get("type") != "event_msg":
+        return
+    if kind == "turn_aborted":
+        yield 0, Message("NOTICE", "Turn interrupted: " + str(payload.get("reason", "unspecified")))
+    elif kind in {"user_message", "agent_message"}:
+        role = "user" if kind == "user_message" else "assistant"
+        content = payload.get("message")
+        if role == "user":
+            attachments = [f"[local_image: {p}]" for p in payload.get("local_images", [])]
+            attachments += ["[input_image: embedded attachment; see source log]" for _ in payload.get("images", [])]
+            attachments += [f"[audio: {p}]" for p in payload.get("local_audio", [])]
+            if attachments:
+                blocks = content if isinstance(content, list) else [{"type": "text", "text": content}]
+                content = [*blocks, *({"type": "text", "text": ref} for ref in attachments)]
+        for message in _codex_messages({**payload, "role": role, "content": content}):
+            yield 2, message
+    elif kind == "item_completed":
+        item = _mapping(payload.get("item"))
+        if item.get("type") in {"UserMessage", "AgentMessage"}:
+            role = "user" if item["type"] == "UserMessage" else "assistant"
+            for message in _codex_messages({**item, "role": role}):
+                yield 3, message
+        elif item.get("type") == "Plan" and item.get("text"):
+            yield 3, Message("AGENT", str(item["text"]).strip())
+        elif item.get("type") == "ExitedReviewMode":
+            yield 3, Message("AGENT", _display(item.get("review_output")).strip())
+    elif kind == "task_complete" and payload.get("last_agent_message"):
+        yield 4, Message("AGENT", str(payload["last_agent_message"]).strip())
 
 
 def _message_key(message: Message) -> tuple[str, str]:
+    if message.role == "NOTICE":
+        return message.role, "Turn interrupted" if message.text.startswith("Turn interrupted: ") else message.text
     # Mirror events omit binary attachments. Their textual portion still pairs.
     text = re.sub(
         r"\[(?:input_image|output_image|local_image|image|audio|input_audio|output_audio|document|file|input_file): [^\n]*\]",
@@ -614,12 +657,21 @@ def _message_key(message: Message) -> tuple[str, str]:
     return message.role, text.strip()
 
 
-def _codex_records(paths: Sequence[Path]) -> Iterator[tuple[str, Path, Record]]:
+def _codex_record(record: Record) -> Record:
+    if record.get("type") in CODEX_KNOWN_RESPONSES:
+        return {"type": "response_item", "_line": record.pop("_line", None), "payload": record}
+    return record
+
+
+def _codex_records(parts: Sequence[tuple[Path, int | None]]) -> Iterator[tuple[str, Path, Record]]:
     scope = "initial"
-    for path in paths:
-        for record in _records(path):
+    for path, end in parts:
+        for raw in _records(path, end=end):
+            record = _codex_record(raw)
             payload = _mapping(record.get("payload"))
-            if record.get("type") == "event_msg" and payload.get("type") == "task_started":
+            if record.get("type") == "session_meta" and record["_line"] == 1 and not payload.get("history_base"):
+                scope = str(path)
+            elif record.get("type") == "event_msg" and payload.get("type") == "task_started":
                 scope = str(payload.get("turn_id") or f"{path}:{record['_line']}")
             elif record.get("type") == "turn_context" and payload.get("turn_id"):
                 scope = str(payload["turn_id"])
@@ -633,37 +685,44 @@ def _contains_executable_question(code: str) -> bool:
     return bool(re.search(r"(?:tools|functions)\.request_user_input(?:_async)?\s*\(", code))
 
 
-def _codex_entries(path: Path, *, paths: Sequence[Path] | None = None, include_tools: bool = False) -> Iterator[Entry]:
+def _codex_entries(path: Path, single_session: bool, include_tools: bool) -> Iterator[Entry]:
     # Event and response messages are two representations of the same exchange.
     # Match occurrence counts, not a text set: repeated real messages must survive.
-    paths = paths or [path]
-    counts: list[Counter[tuple[str, str, str]]] = [Counter() for _ in range(4)]
+    paths = [path] if single_session else codex_continuation_paths(path)
+    parts = [(path, None)] if single_session else _codex_history(paths)
+    if parts[0][1] is not None:
+        # Keep the selected branch as the export identity, including in JSON.
+        yield Message("NOTICE", "Inherited history for " + paths[0].name, source=str(paths[0]))
+    counts: Counter[tuple[int, str, str, str]] = Counter()
+
     def result_key(scope: str, payload: Record) -> tuple[str, str, str, str]:
         return scope, str(payload.get("type")), str(payload.get("call_id")), json.dumps(payload.get("output"), sort_keys=True)
 
     tool_counts: Counter[tuple[str, str, str, str]] = Counter()
     tool_ids: set[tuple[str, str]] = set()
-    for scope, _, record in _codex_records(paths):
+    for scope, _, record in _codex_records(parts):
         payload = _mapping(record.get("payload"))
         if include_tools and record.get("type") == "response_item" and payload.get("type") in CODEX_TOOL_RESULTS:
             tool_counts[result_key(scope, payload)] += 1
         if include_tools and record.get("type") == "response_item" and payload.get("type") in CODEX_TOOL_CALLS | CODEX_TOOL_RESULTS:
             tool_ids.update((scope, value) for key in ("id", "call_id") if isinstance(value := payload.get(key), str))
-        representation = _codex_representation(record)
-        if representation:
-            lane, message = representation
-            counts[lane][scope, *_message_key(message)] += 1
-    occurrences: list[Counter[tuple[str, str, str]]] = [Counter() for _ in range(4)]
+        for lane, message in _codex_representations(record):
+            counts[lane, scope, *_message_key(message)] += 1
+    occurrences: Counter[tuple[int, str, str, str]] = Counter()
     history: Counter[Message] = Counter()
     calls: dict[str, tuple[str, Record]] = {}
-    for scope, path, record in _codex_records(paths):
+    for scope, path, record in _codex_records(parts):
         payload = _mapping(record.get("payload"))
         kind = payload.get("type")
-        if record.get("type") == "session_meta" and len(paths) > 1:
+        if record.get("type") == "session_meta" and record["_line"] == 1 and len(parts) > 1:
             text = f"Session log: {path.name}"
             boundary = _mapping(payload.get("history_base")).get("end_ordinal_exclusive")
             if boundary is not None:
                 text += f". Resumed from history before record {boundary}; earlier exchanges retained above."
+            elif path != parts[0][0] and not payload.get("history_base"):
+                text += ". No history checkpoint was recorded for this segment."
+                calls.clear()
+                history.clear()
             yield _located(Message("NOTICE", text), record, path)
         if record.get("type") == "turn_context" and isinstance(payload.get("model"), str):
             effort = payload.get("effort")
@@ -686,15 +745,14 @@ def _codex_entries(path: Path, *, paths: Sequence[Path] | None = None, include_t
                 # output. These completed items retain those nested results.
                 if item.get("type") in CODEX_TOOL_ITEMS and (scope, item.get("id")) not in tool_ids:
                     yield _located(_tool_message(item, result=True), record, path)
+        for lane, message in _codex_representations(record):
+            key = (scope, *_message_key(message))
+            occurrences[lane, *key] += 1
+            if all(counts[higher, *key] < occurrences[lane, *key] for higher in range(lane)):
+                history[message] += 1
+                yield _located(message, record, path)
         visible = None
-        representation = _codex_representation(record)
-        if representation:
-            lane, visible = representation
-            key = (scope, *_message_key(visible))
-            occurrences[lane][key] += 1
-            if any(counts[higher][key] >= occurrences[lane][key] for higher in range(lane)):
-                visible = None
-        elif record.get("type") == "response_item":
+        if record.get("type") == "response_item":
             if kind == "function_call":
                 name = str(payload.get("name", "")).split(".")[-1]
                 if name in QUESTION_TOOLS:
@@ -717,14 +775,13 @@ def _codex_entries(path: Path, *, paths: Sequence[Path] | None = None, include_t
                 if item_type not in CODEX_MESSAGE_ITEMS | CODEX_TOOL_ITEMS | CODEX_INTERNAL_ITEMS:
                     warnings.warn(f"{path}:{record['_line']}: unknown Codex completed item: {item_type}", ExportWarning, stacklevel=2)
                     visible = Message("NOTICE", f"[Unsupported {item_type} item; see source log]")
-            elif kind == "turn_aborted":
-                visible = Message("NOTICE", "Turn interrupted: " + str(payload.get("reason", "unspecified")))
             elif kind == "thread_rolled_back":
                 visible = Message(
                     "NOTICE", f"Conversation rolled back ({payload.get('num_turns', '?')} turns); earlier exchanges retained above."
                 )
-            elif kind not in {"user_message", "agent_message"} and isinstance(payload.get("message"), str):
-                warnings.warn(f"{path}:{record['_line']}: unknown message event: {kind}", ExportWarning, stacklevel=2)
+            elif kind not in {"user_message", "agent_message", "turn_aborted"} and isinstance(payload.get("message"), str):
+                if kind != "error":
+                    warnings.warn(f"{path}:{record['_line']}: unknown message event: {kind}", ExportWarning, stacklevel=2)
                 visible = Message("NOTICE", f"{kind}:\n{payload['message']}")
         elif record.get("type") == "compacted":
             # Recover readable history when the source only retained a compacted
@@ -733,8 +790,9 @@ def _codex_entries(path: Path, *, paths: Sequence[Path] | None = None, include_t
             for item in payload.get("replacement_history") or []:
                 if not isinstance(item, dict) or item.get("type") != "message":
                     continue
-                recovered = _codex_message(item)
-                if recovered:
+                for recovered in _codex_messages(item):
+                    if recovered.role == "NOTICE":
+                        continue
                     snapshot[recovered] += 1
                     if snapshot[recovered] > history[recovered]:
                         yield _located(Message("NOTICE", "Following message recovered from compaction history."), record, path)
@@ -894,14 +952,21 @@ def _antigravity_entries(path: Path, *, include_tools: bool = False, activity: b
 ANTIGRAVITY_TYPES = {"USER_INPUT", "PLANNER_RESPONSE", "CHECKPOINT", "GENERIC", "SYSTEM_MESSAGE"}
 
 
+def _codex_header(record: Record) -> Record:
+    if record.get("type") == "session_meta":
+        return _mapping(record.get("payload"))
+    # Flat rollouts store the session header and response items without envelopes.
+    if "type" not in record and {"instructions", "id", "timestamp"} <= record.keys():
+        return record
+    return {}
+
+
 def _record_formats(record: Record) -> set[SessionFormat]:
     record_type = record.get("type")
     if record_type in ANTIGRAVITY_TYPES and isinstance(record.get("step_index"), int) and "source" in record:
         return {SessionFormat.ANTIGRAVITY}
-    if record_type == "session_meta":
-        payload = _mapping(record.get("payload"))
-        if str(payload.get("originator", "")).startswith("codex"):
-            return {SessionFormat.CODEX}
+    if _codex_header(record):
+        return {SessionFormat.CODEX}
     if record_type == "response_item":
         return {SessionFormat.CODEX}
     if record_type in {"compacted", "event_msg"}:
@@ -961,7 +1026,7 @@ def _codex_meta(path: Path) -> Record:
             record = _json_object(handle.readline())
     except OSError:
         return {}
-    return _mapping(record.get("payload")) if record.get("type") == "session_meta" else {}
+    return _codex_header(record)
 
 
 def _codex_id(meta: Record) -> str | None:
@@ -969,56 +1034,119 @@ def _codex_id(meta: Record) -> str | None:
     return value if isinstance(value, str) else None
 
 
+def _storage_id(path: Path, thread: str) -> str:
+    prefix, sep, suffix = path.stem.rpartition("_")
+    return suffix if sep and prefix.endswith(f"-{thread}") else thread
+
+
 def _codex_segment_order(paths: Sequence[Path], session_id: str) -> list[Path] | None:
-    """Accept one thread's base log and explicitly linked resumes, never another fork."""
+    """One logical thread, one original rollout, unique physical segment IDs."""
     headers = [(path, _codex_meta(path)) for path in paths]
     if any(_codex_id(meta) != session_id for _, meta in headers):
         return None
-    bases = [(path, meta) for path, meta in headers if not meta.get("history_base")]
-    if len(bases) > 1:
-        return None
-    resumes = [(path, meta) for path, meta in headers if meta.get("history_base")]
-    resumes.sort(key=lambda pair: (str(pair[1].get("timestamp", "")), str(pair[0])))
-    known = {session_id}
-    for path, meta in [*bases, *resumes]:
-        if meta.get("history_base") and _mapping(meta.get("history_base")).get("thread_id") not in known:
+
+    def order(pair: tuple[Path, Record]) -> tuple[bool, float]:
+        path, meta = pair
+        started = _time(meta.get("timestamp"))
+        return _storage_id(path, session_id) != session_id, started.timestamp() if started else 0
+
+    headers.sort(key=order)
+    original, first = headers[0]
+    known = {_storage_id(original, session_id)}
+    for index, (path, meta) in enumerate(headers[1:], 1):
+        storage = _storage_id(path, session_id)
+        if not storage or storage in known or meta.get("forked_from_id"):
             return None
-        # A later resume may reference the previous segment's storage ID,
-        # while every header continues to carry the original thread ID.
-        prefix, separator, segment_id = path.stem.rpartition("_")
-        if separator and prefix.endswith(f"-{session_id}"):
-            known.add(segment_id)
-    return [path for path, _ in [*bases, *resumes]]
+        if meta.get("history_base"):
+            target = _mapping(meta["history_base"]).get("thread_id")
+            if not isinstance(target, str) or target not in known:
+                return None
+        else:
+            # Paginated Codex can start another context in the same thread.
+            # Only accept a distinct storage file with explicit matching identity.
+            previous, prior = headers[index - 1]
+            started, last = _time(meta.get("timestamp")), _time(prior.get("timestamp"))
+            if (
+                session_id not in known or first.get("cwd") != meta.get("cwd")
+                or any(m.get("history_mode") != "paginated" or m.get("session_id") != session_id for m in (first, meta))
+                or not started or not last or started <= last
+            ):
+                return None
+            # Conflicting live contexts cannot be linearized from their start times.
+            with previous.open("rb") as handle:
+                tail = deque(handle, maxlen=1)
+            if tail and (finished := _time(_json_object(tail[0].decode("utf-8", "replace")).get("timestamp"))) and finished > started:
+                return None
+        known.add(storage)
+    return [path for path, _ in headers]
 
 
-def codex_continuation_paths(path: Path) -> list[Path]:
-    """Find explicit resumes of the same Codex thread across dated log directories."""
-    meta = _codex_meta(path)
-    session_id = _codex_id(meta)
+def _rollouts(path: Path) -> Iterator[Path]:
+    root = next((p for p in path.parents if p.name in {"sessions", "archived_sessions"}), None)
+    if root is None:
+        yield from path.parent.rglob("*.jsonl")
+    else:
+        for directory in ("sessions", "archived_sessions"):
+            yield from (root.parent / directory).rglob("*.jsonl")
+
+
+def codex_continuation_paths(path: Path, candidates: Iterable[Path] | None = None) -> list[Path]:
+    """Resolve the selected thread independently of any inherited fork prefix."""
+    session_id = _codex_id(_codex_meta(path))
     if not session_id:
         return [path]
-    # A copied rollout can still find its siblings; installed logs span dates and
-    # may have moved between sessions/ and archived_sessions/.
-    root = next((p for p in path.parents if p.name in {"sessions", "archived_sessions"}), path.parent)
-    roots = [root]
-    if root.name in {"sessions", "archived_sessions"}:
-        roots = [root.parent / "sessions", root.parent / "archived_sessions"]
-    candidates = [path]
-    for directory in roots:
-        for candidate in directory.rglob("*.jsonl"):
-            if _filename_matches(candidate, session_id) and _codex_id(_codex_meta(candidate)) == session_id:
-                candidates.append(candidate)
-    paths = _codex_segment_order(_unique_resolved(candidates), session_id)
-    if paths is None:
-        if len(_unique_resolved(candidates)) > 1:
-            raise SessionError("Ambiguous Codex continuation files; use --single-session to export one file.")
-        paths = [path]
-    base = _mapping(_codex_meta(paths[0]).get("history_base"))
-    if base:
-        warnings.warn(
-            f"{paths[0]}: linked Codex history is missing (thread {base.get('thread_id')})", ExportWarning, stacklevel=2
-        )
+    files = _rollouts(path) if candidates is None else candidates
+    siblings = [p for p in files if session_id in p.name and _filename_matches(p, session_id)]
+    paths = _codex_segment_order(_unique_resolved([path, *siblings]), session_id)
+    if not paths:
+        raise SessionError("Ambiguous Codex continuation files; use --single-session to export one file.")
     return paths
+
+
+def _valid_checkpoint(path: Path, base: Record) -> bool:
+    """Require both physical and logical boundaries before reading a fork prefix."""
+    end, ordinal = base.get("end_byte_offset"), base.get("end_ordinal_exclusive")
+    if type(end) is not int or type(ordinal) is not int or end <= 0 or ordinal <= 0:
+        return False
+    try:
+        with path.open("rb") as handle:
+            for line in handle:
+                if handle.tell() >= end:
+                    return handle.tell() == end and _json_object(line.decode("utf-8", "replace")).get("ordinal") == ordinal - 1
+    except OSError:
+        return False
+    return False
+
+
+def _codex_history(paths: list[Path]) -> list[tuple[Path, int | None]]:
+    """Follow exact storage pointers backwards. Never import a parent's later turns."""
+    inherited = []
+    seen = set(paths)
+    current = paths[0]
+    while True:
+        meta = _codex_meta(current)
+        base = _mapping(meta.get("history_base"))
+        if not meta.get("history_base"):
+            break
+        target = base.get("thread_id")
+        matches = []
+        if isinstance(target, str) and target:
+            for candidate in _rollouts(current):
+                if not candidate.stem.endswith(("-" + target, "_" + target)) and candidate.stem != target:
+                    continue
+                thread = _codex_id(_codex_meta(candidate))
+                if thread and (thread == _codex_id(meta) or meta.get("forked_from_id")) and _storage_id(candidate, thread) == target:
+                    matches.append(candidate.resolve())
+        if len(matches) != 1 or matches[0] in seen or not _valid_checkpoint(matches[0], base):
+            warnings.warn(
+                f"{current}: linked Codex history is missing or invalid (thread {target})", ExportWarning, stacklevel=2
+            )
+            inherited.clear()
+            break
+        current = matches[0]
+        seen.add(current)
+        inherited.append((current, base["end_byte_offset"]))
+    return [*reversed(inherited), *((path, None) for path in paths)]
 
 
 def _matches_session_metadata(path: Path, session_id: str) -> bool:
@@ -1075,13 +1203,10 @@ def resolve_session(source: str, roots: Sequence[Path] = DEFAULT_SESSION_ROOTS) 
     if filename_matches:
         matches = _unique_resolved(filename_matches)
     else:
-        metadata_matches = _unique_resolved(
+        matches = _unique_resolved(
             candidate for candidate in candidates if candidate.is_file() and _matches_session_metadata(candidate, source)
         )
-        matches = metadata_matches
 
-    # Subagent logs can copy the parent session ID into their metadata. The
-    # canonical file named by that ID is the unambiguous answer when present.
     if not matches:
         searched = ", ".join(str(root.expanduser()) for root in roots)
         raise SessionError(f"Session not found: {source} (searched {searched})")
@@ -1096,13 +1221,7 @@ def resolve_session(source: str, roots: Sequence[Path] = DEFAULT_SESSION_ROOTS) 
 def entries_from(path: Path, session_format: SessionFormat | None = None, *, include_tools: bool = False) -> Iterator[Entry]:
     """Yield visible messages, tool uses, and model changes from *path* in source order."""
 
-    session_format = session_format or detect_session_format(path)
-    if session_format is SessionFormat.CLAUDE:
-        yield from _claude_entries(path, include_tools=include_tools)
-    elif session_format is SessionFormat.ANTIGRAVITY:
-        yield from _antigravity_entries(path, include_tools=include_tools)
-    else:
-        yield from _codex_entries(path, include_tools=include_tools)
+    yield from conversation_entries(path, single_session=True, session_format=session_format, include_tools=include_tools)
 
 
 def messages_from(path: Path, session_format: SessionFormat | None = None) -> Iterator[Message]:
@@ -1186,8 +1305,7 @@ def conversation_entries(
         yield from _antigravity_entries(path, include_tools=include_tools, activity=activity, models=models)
         return
     if session_format is SessionFormat.CODEX:
-        paths = [path] if single_session else codex_continuation_paths(path)
-        entries = _codex_entries(path, paths=paths, include_tools=include_tools)
+        entries = _codex_entries(path, single_session, include_tools)
     else:
         entries = _claude_conversation_entries(path, single_session, include_tools)
     for entry in entries:
@@ -1309,16 +1427,14 @@ def _codex_info(path: Path, read_index: Callable[[Path], Record]) -> SessionInfo
     try:
         with path.open(encoding="utf-8", errors="replace") as handle:
             first = _json_object(handle.readline())
-            if first.get("type") == "session_meta":
-                meta = _mapping(first.get("payload"))
+            meta = _codex_header(first)
             # The first prompt is near the top; do not read multi-megabyte rollouts to find it.
             for line in islice(handle, 400):
                 if '"user' in line or '"UserMessage"' in line:
-                    representation = _codex_representation(_json_object(line))
-                    if representation and representation[1].role == "USER":
-                        info.first_prompt = _one_line(representation[1].text)
-                        if info.first_prompt:
-                            break
+                    messages = _codex_representations(_codex_record(_json_object(line)))
+                    info.first_prompt = next((_one_line(m.text) for _, m in messages if m.role == "USER"), None)
+                    if info.first_prompt:
+                        break
     except OSError:
         pass
     session_id = meta.get("id") or meta.get("session_id")
@@ -1582,13 +1698,28 @@ def recent_sessions(roots: Sequence[Path] = DEFAULT_SESSION_ROOTS, limit: int = 
                 continue
     found.sort(key=lambda item: item[0], reverse=True)
     sessions = []
+    selected: set[Path] = set()
+    codex_files = [path for _, path, fmt in found if fmt == SessionFormat.CODEX]
+    for root in roots:
+        codex_files.extend((root.expanduser() / "archived_sessions").rglob("*.jsonl"))
     read_index = cache(_session_index)
     for mtime, path, session_format in found[:limit]:
+        if path in selected:
+            continue
         # A discovered log can disappear before the picker reads its first prompt.
         try:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", ExportWarning)
-                info = session_info(path, session_format, read_index=read_index)
+                if session_format == SessionFormat.CODEX:
+                    thread = codex_continuation_paths(path, codex_files)
+                    selected.update(thread)
+                    info = session_info(thread[0], session_format, read_index=read_index)
+                    for segment in thread[1:]:
+                        if info.first_prompt or not info.interactive:
+                            break
+                        info.first_prompt = session_info(segment, session_format, read_index=read_index).first_prompt
+                else:
+                    info = session_info(path, session_format, read_index=read_index)
         except (OSError, SessionError):
             continue
         if info.interactive and info.first_prompt:

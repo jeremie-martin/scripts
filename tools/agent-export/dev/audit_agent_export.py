@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import time
 import warnings
 from collections import Counter
@@ -29,6 +30,10 @@ from scripts_agent_export import (
     SessionError,
     _antigravity_text,
     _antigravity_transcript,
+    _codex_header,
+    _codex_id,
+    _codex_meta,
+    _codex_record,
     conversation_entries,
     detect_session_format,
     entries_from,
@@ -93,6 +98,10 @@ def audit(roots: list[Path], days: float) -> dict:
                         continue
                     if not isinstance(record, dict):
                         continue
+                    if _codex_header(record):
+                        provider = "codex"
+                    if provider == "codex":
+                        record = _codex_record(record)
                     kind = record.get("type")
                     if kind in ANTIGRAVITY_TYPES and "step_index" in record:
                         provider = "antigravity"
@@ -177,6 +186,17 @@ def audit(roots: list[Path], days: float) -> dict:
                 try:
                     messages, tool_lines, tool_roles = _check_exports(path)
                     detailed_roles.update({f"{provider}/{role}": count for role, count in tool_roles.items()})
+                    if provider == "codex":
+                        # Check speaker attribution independently of the parser. Both export
+                        # modes could otherwise agree on the same misclassified machine event.
+                        leaked = [
+                            m.line for m in messages if m.role == "USER"
+                            and re.fullmatch(
+                                r"<(turn_aborted|subagent_notification|recommended_plugins|goal_context)>.*</\1>", m.text, re.S
+                            )
+                        ]
+                        if leaked:
+                            problems.append({"file": str(path), "machine_events_as_user": leaked})
                     exported_lines = set()
                     for message in messages:
                         roles[f"{provider}/{message.role}"] += 1
@@ -200,7 +220,11 @@ def audit(roots: list[Path], days: float) -> dict:
             warnings.simplefilter("always", ExportWarning)
             try:
                 messages, _, _ = _check_exports(path, joined=True)
-                joined_sources.update(message.source for message in messages if message.source)
+                sources = {message.source for message in messages if message.source}
+                # A fork only checks a prefix of its parents. Audit each full parent separately.
+                if thread := _codex_id(_codex_meta(path)):
+                    sources = {source for source in sources if _codex_id(_codex_meta(Path(source))) == thread}
+                joined_sources.update(sources)
                 totals["joined_conversations_checked"] += 1
             except (SessionError, OSError) as exc:
                 problems.append({"file": str(path), "mode": "joined", "error": str(exc)})

@@ -85,19 +85,37 @@ message with its source file, JSONL line, and timestamp. With `--include-tools`,
 tool messages have the roles `TOOL_CALL` and `TOOL_RESULT`; their `text` field
 contains the recorded payload serialized as JSON, including call IDs when present.
 
-Explicit Claude continuation links are followed in both directions by default;
-copied records are deduplicated by message UUID. Codex resume files carrying the
-same thread ID and explicit history-base metadata are joined across dated session
-and archive directories, including links to a previous resume's storage ID and
-when a resume file is selected directly. Pending questions and plans remain
-connected to answers in later files. Joined exports use the first file's session
-identity, title, and start date, whichever continuation was selected. Each
-file boundary is marked; earlier exchanges are retained even when a resume starts
-from an older history checkpoint. Codex's response, event, and
-completed-item representations are matched by occurrence within a turn, so
-ordinary repeated replies survive. Codex forks are exported as the selected
-branch's recorded history; separate forks and subagents are not automatically
-merged. In-log rollbacks are marked, with the earlier exchanges retained.
+## How session history is selected
+
+Claude continuations follow explicit links in both directions. Copied messages
+are deduplicated by UUID. Pending questions and plans can receive answers in
+later files.
+
+Codex stores a conversation under a thread ID. Each resume can have its own
+storage ID. ID lookup, the picker and direct paths use the same ordering across
+active and archived rollouts. The picker shows one row per resolved Codex thread.
+The export keeps the thread's original title and start date and marks each file
+boundary. Earlier exchanges remain visible after a rollback or a resume from an
+older checkpoint.
+
+Some paginated rollouts start another segment without a history checkpoint.
+The exporter keeps these segments together when the thread and session IDs
+agree, storage IDs are distinct, and the project and chronology are consistent.
+It marks the missing checkpoint and treats the segment as a fresh context.
+Conflicting logs remain ambiguous. To inspect just one file, pass its path
+with `--single-session`.
+
+A fork keeps its own identity. When it references inherited history, the exporter
+checks the parent file's byte offset and record ordinal and reads only the prefix
+ending at that checkpoint. Later parent turns and sibling branches stay separate.
+Missing, cyclic or inconsistent links warn and prevent a strict export.
+`--single-session` skips inherited history as well as resumes.
+
+Codex response, event and completed-item records are matched by occurrence
+within a turn. Repeated replies survive. Interruptions, goal context and
+subagent updates appear as notices. Tool search and recorded collaboration
+results are available with `--include-tools`. Older flat Codex rollouts use
+the same message and tool extraction rules.
 
 Antigravity CLI writes its transcripts in `brain/<id>/.system_generated/logs/`.
 ID lookup and the picker prefer `transcript_full.jsonl` and fall back to
@@ -134,8 +152,9 @@ uv run --project tools/agent-export --locked pytest tools/agent-export/tests
 The audit selects files by modification time and inspects their full history,
 including subagent logs as format samples. It checks both export modes, then joins
 interactive conversations and checks both modes again. It reports structural
-counts, warnings, missing human dialogue or recognized dialogue-tool calls, and
-missing tool details, without printing conversation text. It exits nonzero on
+counts, warnings, Codex machine events attributed to the user, missing human
+dialogue or recognized dialogue-tool calls, and missing tool details. It omits
+conversation text. It exits nonzero on
 problems. This checks format coverage; it cannot guarantee support for future
 agent log formats. Unknown conversation records still warn, and `--strict` refuses
 to write an incomplete export.

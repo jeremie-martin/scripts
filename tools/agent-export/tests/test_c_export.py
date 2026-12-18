@@ -1305,3 +1305,188 @@ def test_audit_reports_missing_history_only_visible_when_joining(tmp_path: Path,
     assert report["problems"][0]["mode"] == "joined"
     assert "Linked session is missing" in report["problems"][0]["warning"]
     assert "PRIVATE" not in json.dumps(report)
+
+
+def paginated(path: Path, thread: str, day: int, *records: dict, **fields: object) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    header = {
+        "type": "session_meta",
+        "payload": {
+            "id": thread, "session_id": thread, "history_mode": "paginated", "cwd": "/work",
+            "timestamp": f"2026-12-{day:02d}T09:00:00Z", **fields,
+        },
+    }
+    return write_jsonl(path, [dict(record, ordinal=i) for i, record in enumerate((header, *records))])
+
+
+def test_paginated_thread_has_one_identity_across_lookup_picker_and_export(tmp_path: Path) -> None:
+    root = tmp_path / ".codex"
+    day = root / "sessions/2026/12/15"
+    prompt = response("message", role="user", content="Continue")
+    base = paginated(day / "rollout-a-thread.jsonl", "thread", 15, prompt, event("turn_aborted", reason="cancelled"))
+    fresh = paginated(day / "rollout-b-thread_second.jsonl", "thread", 16, prompt)
+    resume = paginated(root / "archived_sessions/rollout-c-thread_third.jsonl", "thread", 17,
+                       response("message", role="assistant", content="Done"), history_base={"thread_id": "second"})
+    last = paginated(root / "sessions/2026/12/18/rollout-d-thread_fourth.jsonl", "thread", 18,
+                     prompt, history_base={"thread_id": "third"})
+    assert resolve_session("thread", [root]) == base
+    assert [info.path for info in recent_sessions([root])] == [base]
+    for path in (base, fresh, resume, last):
+        messages = list(conversation_from(path))
+        assert [m.source for m in messages if m.role in {"USER", "AGENT"}] == list(map(str, (base, fresh, resume, last)))
+        assert sum("No history checkpoint" in m.text for m in messages) == 1
+        assert {m.source for m in conversation_from(path, single_session=True)} == {str(path)}
+    result = CliRunner().invoke(app, [str(last), "--strict"])
+    assert result.exit_code == 0
+    assert "2026-12-15" in result.stdout and "Done" in result.stdout
+
+
+@pytest.mark.parametrize("conflict", [
+    {"history_mode": "legacy"}, {"session_id": "different"}, {"cwd": "/other"}, {"forked_from_id": "other"},
+    {"history_base": {"thread_id": "unknown"}}, {"timestamp": "2026-12-01T09:00:00Z"},
+])
+def test_paginated_conflicting_roots_stay_ambiguous(tmp_path: Path, conflict: dict) -> None:
+    first = paginated(tmp_path / "rollout-a-thread.jsonl", "thread", 1)
+    paginated(tmp_path / "rollout-b-thread_second.jsonl", "thread", 2, **conflict)
+    with pytest.raises(SessionError, match="Multiple sessions"):
+        resolve_session("thread", [tmp_path])
+    with pytest.raises(SessionError, match="Ambiguous"):
+        list(conversation_from(first))
+
+
+def checkpoint(path: Path, thread: str) -> dict:
+    data = path.read_bytes()
+    return {"thread_id": thread, "end_byte_offset": len(data), "end_ordinal_exclusive": len(data.splitlines())}
+
+
+def test_fork_uses_only_validated_prefix_and_keeps_its_identity(tmp_path: Path, audit_logs) -> None:
+    parent = paginated(tmp_path / "archived_sessions/rollout-a-parent.jsonl", "parent", 1,
+                       response("message", role="user", content="Earlier"))
+    base = checkpoint(parent, "parent")
+    with parent.open("a") as handle:
+        handle.write(json.dumps(response("message", role="assistant", content="PRIVATE later reply")) + "\n")
+    child = paginated(tmp_path / "sessions/rollout-b-child.jsonl", "child", 2,
+                      response("message", role="assistant", content="Branch"), forked_from_id="parent", history_base=base)
+    grandchild = paginated(tmp_path / "sessions/rollout-c-grandchild.jsonl", "grandchild", 3,
+                           response("message", role="user", content="Continue"), forked_from_id="child",
+                           history_base=checkpoint(child, "child"))
+    messages = list(conversation_from(grandchild))
+    assert [(m.text, m.source) for m in messages if m.role != "NOTICE"] == [
+        ("Earlier", str(parent)), ("Branch", str(child)), ("Continue", str(grandchild)),
+    ]
+    assert messages[0].source == str(grandchild)
+    assert [m.text for m in conversation_from(child, single_session=True)] == ["Branch"]
+    result = CliRunner().invoke(app, [str(child), "--strict"])
+    assert result.exit_code == 0
+    assert "2026-12-02" in result.stdout and "PRIVATE" not in result.stdout
+    report = audit_logs([tmp_path], days=1)
+    assert report["problems"] == []
+    assert report["totals"]["joined_conversations_checked"] == 3
+
+
+@pytest.mark.parametrize("key", ["end_byte_offset", "end_ordinal_exclusive"])
+def test_fork_rejects_inconsistent_checkpoint(tmp_path: Path, key: str) -> None:
+    parent = paginated(tmp_path / "rollout-a-parent.jsonl", "parent", 1, response("message", role="user", content="Parent"))
+    base = checkpoint(parent, "parent")
+    base[key] -= 1
+    child = paginated(tmp_path / "rollout-b-child.jsonl", "child", 2, response("message", role="user", content="Child"),
+                      forked_from_id="parent", history_base=base)
+    with pytest.warns(ExportWarning, match="missing or invalid"):
+        assert [m.text for m in conversation_from(child)] == ["Child"]
+    assert CliRunner().invoke(app, [str(child), "--strict"]).exit_code == 1
+
+
+@pytest.mark.parametrize("include_tools", [False, True])
+def test_machine_envelopes_do_not_impersonate_the_user(tmp_path: Path, include_tools: bool, audit_logs) -> None:
+    aborted = "<turn_aborted>Interrupted</turn_aborted>"
+    notification = '<subagent_notification>{"agent_id":"x","status":{"completed":"Done"}}</subagent_notification>'
+    path = paginated(tmp_path / "sessions/rollout-a-thread.jsonl", "thread", 1,
+                     response("message", role="user", content="<recommended_plugins>setup</recommended_plugins>"),
+                     response("message", role="user", content=aborted),
+                     event("turn_aborted", reason="cancelled"),
+                     event("task_started", turn_id="second"),
+                     event("item_completed", item={"type": "UserMessage", "content": aborted}),
+                     response("message", role="user", content=notification),
+                     event("user_message", message=notification),
+                     response("message", role="user", content="Explain " + aborted))
+    assert list(entries_from(path, include_tools=include_tools)) == [
+        Message("NOTICE", "Turn interrupted: cancelled"), Message("NOTICE", "Turn interrupted"),
+        Message("NOTICE", "Subagent completed\n\nDone"), Message("USER", "Explain " + aborted),
+    ]
+    assert recent_sessions([tmp_path])[0].first_prompt == "Explain " + aborted
+    assert audit_logs([tmp_path], days=1)["problems"] == []
+
+
+def test_codex_search_collaboration_skill_and_snapshots(tmp_path: Path) -> None:
+    path = write_jsonl(tmp_path / "tools.jsonl", [
+        response("ghost_snapshot", id="hidden"),
+        response("message", role="user", content=[{"type": "skill", "name": "review", "path": "/internal"}]),
+        response("tool_search_call", call_id="s"), response("tool_search_output", call_id="s"),
+        response("function_call", call_id="a", name="spawn_agent"),
+        event("item_completed", item={"type": "CollabAgentToolCall", "id": "a"}),
+        event("item_completed", item={"type": "CollabAgentToolCall", "id": "b"}),
+    ])
+    assert list(messages_from(path)) == [Message("USER", "$review")]
+    detailed = [m for m in entries_from(path, include_tools=True) if isinstance(m, Message)]
+    assert [m.role for m in detailed] == ["USER", "TOOL_CALL", "TOOL_RESULT", "TOOL_CALL", "TOOL_RESULT"]
+    assert json.loads(detailed[-1].text)["id"] == "b"
+    assert CliRunner().invoke(app, [str(path), "--strict", "--include-tools"]).exit_code == 0
+
+
+def test_flat_rollout_uses_the_same_message_and_tool_reader(tmp_path: Path) -> None:
+    path = write_jsonl(tmp_path / "rollout-a-thread.jsonl", [
+        {"id": "thread", "timestamp": "2025-08-01T12:00:00Z", "instructions": "private"},
+        {"record_type": "state"}, {"type": "message", "role": "user", "content": "Question"},
+        {"type": "function_call", "name": "shell", "call_id": "call"},
+        {"type": "reasoning", "content": "private"}, {"type": "message", "role": "assistant", "content": "Answer"},
+    ])
+    assert session_info(path).first_prompt == "Question"
+    assert list(messages_from(path)) == [Message("USER", "Question"), Message("AGENT", "Answer")]
+    assert [m.role for m in entries_from(path, include_tools=True) if isinstance(m, Message)] == ["USER", "TOOL_CALL", "AGENT"]
+
+
+def test_unlinked_paginated_segments_cannot_overlap(tmp_path: Path) -> None:
+    paginated(tmp_path / "rollout-a-thread.jsonl", "thread", 1,
+              {**event("task_complete"), "timestamp": "2026-12-03T00:00:00Z"})
+    paginated(tmp_path / "rollout-b-thread_second.jsonl", "thread", 2)
+    with pytest.raises(SessionError, match="Multiple sessions"):
+        resolve_session("thread", [tmp_path])
+
+
+def test_fork_of_resume_follows_physical_storage_and_excludes_later_parent(tmp_path: Path) -> None:
+    parent = paginated(tmp_path / "rollout-a-parent.jsonl", "parent", 1, response("message", role="user", content="First"))
+    resume = paginated(tmp_path / "rollout-b-parent_storage.jsonl", "parent", 2,
+                       response("message", role="assistant", content="Next"), history_base=checkpoint(parent, "parent"))
+    child = paginated(tmp_path / "rollout-c-child.jsonl", "child", 3, response("message", role="user", content="Branch"),
+                      forked_from_id="parent", history_base=checkpoint(resume, "storage"))
+    paginated(tmp_path / "rollout-d-parent_after.jsonl", "parent", 4,
+              response("message", role="user", content="Later"), history_base=checkpoint(resume, "storage"))
+    assert [m.text for m in conversation_from(child) if m.role != "NOTICE"] == ["First", "Next", "Branch"]
+
+
+def test_cyclic_fork_never_imports_a_partial_chain(tmp_path: Path) -> None:
+    a = tmp_path / "rollout-a-one.jsonl"
+    b = tmp_path / "rollout-b-two.jsonl"
+    base = {"thread_id": "two", "end_byte_offset": 100, "end_ordinal_exclusive": 2}
+    for _ in range(2):
+        paginated(a, "one", 1, response("message", role="user", content="One"), forked_from_id="two", history_base=base)
+        paginated(b, "two", 2, response("message", role="user", content="Two"), forked_from_id="one", history_base=checkpoint(a, "one"))
+        base = checkpoint(b, "two")
+    with pytest.warns(ExportWarning, match="missing or invalid"):
+        assert [m.text for m in conversation_from(a)] == ["One"]
+
+
+def test_codex_mixed_roles_stay_separate_in_export_and_picker(tmp_path: Path) -> None:
+    prompt = "<recommended_plugins>setup</recommended_plugins>Actual prompt"
+    path = paginated(tmp_path / "sessions/rollout-a-thread.jsonl", "thread", 1,
+                     response("message", role="user", content=[
+                         {"type": "input_text", "text": "<goal_context><objective>Ship it</objective></goal_context>"},
+                         {"type": "input_text", "text": prompt},
+                     ]),
+                     event("user_message", message="Actual prompt"),
+                     event("error", message="Service unavailable"))
+    assert list(messages_from(path)) == [
+        Message("NOTICE", "Current goal: Ship it"), Message("USER", "Actual prompt"), Message("NOTICE", "error:\nService unavailable"),
+    ]
+    assert recent_sessions([tmp_path])[0].first_prompt == "Actual prompt"
+    assert CliRunner().invoke(app, [str(path), "--strict"]).exit_code == 0
