@@ -17,6 +17,7 @@ application, shared runtime environment, or deployment service.
 | [ssh-clipboard](tools/ssh-clipboard/) | Transfer clipboard content over SSH |
 | [nsxiv-open-dir](tools/nsxiv-open-dir/) | Open an image's directory in nsxiv |
 | [latest](tools/latest/) | List the most recently modified files |
+| [clean-cache](tools/clean-cache/) | Preview and clean user or system package caches (`make install-clean-cache`) |
 
 ## Install and update
 

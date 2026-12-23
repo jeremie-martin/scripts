@@ -1,0 +1,224 @@
+#!/usr/bin/env bash
+set -u
+
+usage() {
+    cat <<'HELP'
+Usage: clean-cache [--system | --all] [--apply]
+
+Preview cache sizes and cleanup actions. Add --apply to run the same selection.
+
+  clean-cache           User caches (uv, pip, Go)
+  clean-cache --system  System package downloads only (pacman, APT)
+  clean-cache --all     Both user and system caches
+
+Run as your normal user. Only system cleanup may ask for sudo.
+HELP
+}
+
+apply=false
+scope=user
+for arg in "$@"; do
+    case "$arg" in
+        --apply) apply=true ;;
+        --system|--all)
+            if [[ $scope != user && $scope != "${arg#--}" ]]; then
+                echo "Choose --system for system only or --all for both." >&2
+                exit 2
+            fi
+            scope=${arg#--} ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "Unknown option: $arg" >&2; usage >&2; exit 2 ;;
+    esac
+done
+
+heading= accent= success= reset= warning= warn_reset=
+if [[ -z ${NO_COLOR:-} && ${TERM:-} != dumb ]]; then
+    if [[ -t 1 ]]; then
+        heading=$'\e[1m' accent=$'\e[36m' success=$'\e[32m' reset=$'\e[0m'
+    fi
+    if [[ -t 2 ]]; then
+        warning=$'\e[33m' warn_reset=$'\e[0m'
+    fi
+fi
+
+human() {
+    numfmt --to=iec-i --suffix=B -- "$1"
+}
+
+size() {
+    local result
+    # Skip private staging directories without hiding other read errors.
+    result=$(du -H -s -B1 \
+        --exclude='/var/cache/pacman/pkg/download-??????' \
+        --exclude=/var/cache/apt/archives/partial -- "$1") || return 1
+    printf '%s' "${result%%[[:space:]]*}"
+}
+
+lock_holder() {
+    local lock pid mode path
+    has lslocks || return
+    lock=$(readlink -f -- "$1") || return
+    while read -r pid mode path; do
+        # A trailing star marks a waiter, not a holder.
+        if [[ $path == "$lock" && $mode != *'*' && $pid =~ ^[1-9][0-9]*$ ]]; then
+            echo "$pid"
+            return
+        fi
+    done < <(lslocks -nuo PID,MODE,PATH 2>/dev/null)
+}
+
+# pip and Go have no cache-wide lock. Check open regular files without
+# recursively walking a potentially huge cache or guessing process names.
+open_file_holder() {
+    local dir
+    has lsof && has awk || return
+    dir=$(readlink -f -- "$1") || return
+    lsof -nP -u "$EUID" -Fptn 2>/dev/null | CACHE_ROOT="$dir/" awk '
+        /^p/ { pid = substr($0, 2); regular = 0 }
+        /^t/ { regular = ($0 == "tREG") }
+        /^n/ && regular && index(substr($0, 2), ENVIRON["CACHE_ROOT"]) == 1 { print pid; exit }
+    '
+}
+
+cache_busy() {
+    local label=$1 dir=$2 pid="" reason elapsed name db
+    case $label in
+        uv)
+            # Close the probe descriptor before uv runs.
+            [[ -f $dir/.lock && -r $dir/.lock ]] && has flock || return 1
+            flock -n -E 75 9 9<"$dir/.lock"
+            [[ $? == 75 ]] || return 1
+            reason="Cache busy ($dir/.lock)"
+            pid=$(lock_holder "$dir/.lock") ;;
+        pacman)
+            db=/var/lib/pacman
+            if has pacman-conf; then db=$(pacman-conf DBPath) || db=/var/lib/pacman; fi
+            [[ -e ${db%/}/db.lck ]] || return 1
+            reason="Transaction lock present (${db%/}/db.lck)"
+            if has fuser; then read -r pid _ < <(fuser "${db%/}/db.lck" 2>/dev/null); fi ;;
+        APT)
+            # APT keeps its lock file even when idle.
+            [[ -f $dir/lock ]] || return 1
+            pid=$(lock_holder "$dir/lock")
+            [[ -n $pid ]] || return 1
+            reason="Package archives locked ($dir/lock)" ;;
+        pip|Go)
+            pid=$(open_file_holder "$dir")
+            [[ -n $pid ]] || return 1
+            reason="Open file in $dir" ;;
+        *) return 1 ;;
+    esac
+    printf '  %sSkipped %s%s  %s\n' "$warning" "$label" "$warn_reset" "$reason"
+    if [[ -z $pid ]]; then
+        echo "    Lock holder unavailable."
+    elif read -r elapsed name < <(ps -p "$pid" -o etime=,comm= 2>/dev/null); then
+        printf '    %s (PID %s, running for %s)\n' "$name" "$pid" "$elapsed"
+    else
+        printf '    PID %s\n' "$pid"
+    fi
+    echo "    Retry when the cache is idle."
+}
+
+total=0
+count=0
+status=0
+clean() {
+    local dir=$1 label=$2 action=$3 before after
+    shift 3
+    if [[ -z $dir ]]; then
+        echo "Cannot locate cache for $1" >&2
+        status=1
+        return
+    fi
+    [[ -d $dir ]] || return 0
+    if ! before=$(size "$dir"); then
+        echo "Skipping $dir (cannot measure size)" >&2
+        status=1
+        return
+    fi
+    ((count += 1))
+    printf '  %s%-8s%s %9s   %s\n' "$accent" "$label" "$reset" "$(human "$before")" "$action"
+    $apply || return 0
+    if cache_busy "$label" "$dir" >&2; then
+        status=1
+        return
+    fi
+    if ! "$@" >/dev/null; then
+        echo "Failed: $*" >&2
+        status=1
+    fi
+    after=0
+    if [[ -d $dir ]] && ! after=$(size "$dir"); then
+        echo "Cannot measure $dir after cleanup" >&2
+        status=1
+        return
+    fi
+    total=$((total + before - after))
+    printf '    %s saved, %s remaining\n' "$(human "$((before - after))")" "$(human "$after")"
+}
+
+has() { command -v "$1" >/dev/null; }
+
+user_caches() {
+    local pip
+    if has uv; then clean "$(uv cache dir)" uv "Prune unused entries" uv cache prune; fi
+    for pip in pip pip3; do
+        if has "$pip"; then
+            clean "$("$pip" cache dir)" pip "Clear downloads and wheels" "$pip" cache purge
+            break
+        fi
+    done
+    if has go; then
+        local -x GOTOOLCHAIN=local
+        clean "$(go env GOCACHE)" Go "Clear build cache" go clean -cache
+    fi
+}
+
+system_caches() {
+    local -a elevate=()
+    if (( EUID != 0 )); then elevate=(sudo); fi
+    if has paccache; then
+        clean /var/cache/pacman/pkg pacman "Keep the newest 3 versions per package" \
+            "${elevate[@]}" paccache -r -k 3 -c /var/cache/pacman/pkg
+    elif has pacman; then
+        echo "  Install pacman-contrib to enable pacman cleanup." >&2
+    fi
+    if has apt-get; then
+        clean /var/cache/apt/archives APT "Clear downloaded packages" "${elevate[@]}" apt-get clean
+    fi
+}
+
+section() {
+    local previous=$count
+    printf '\n%s%s caches%s\n' "$heading" "$1" "$reset"
+    "$2"
+    if (( count == previous )); then
+        echo "  No supported caches available."
+    fi
+}
+
+if $apply; then
+    echo "Cleaning caches"
+else
+    echo "Preview only. Sizes include entries that will be kept."
+fi
+if [[ $scope != system ]]; then section User user_caches; fi
+if [[ $scope != user ]]; then section System system_caches; fi
+
+echo
+if $apply; then
+    if (( count )); then echo "${success}Total saved: $(human "$total")${reset}"; fi
+    if (( status )); then echo "Cleanup incomplete. See errors above." >&2; fi
+else
+    selection=""
+    if [[ $scope != user ]]; then selection=" --$scope"; fi
+    if (( count )); then echo "To clean: ${accent}clean-cache$selection --apply${reset}"; fi
+    case $scope in
+        user)   echo "Preview both: clean-cache --all    System only: clean-cache --system" ;;
+        system) echo "Preview both: clean-cache --all" ;;
+    esac
+    if [[ $scope != user ]] && (( EUID != 0 && count )); then
+        echo "Only system cleanup may ask for sudo."
+    fi
+fi
+exit "$status"

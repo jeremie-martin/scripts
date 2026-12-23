@@ -3,7 +3,7 @@ UV ?= uv
 BINDIR ?= $(shell $(UV) tool dir --bin)
 PYTHON_TOOLS := concat transcript ffcut mdclip screenshot agent-export
 PYTHON_PROJECTS := $(addprefix tools/,$(PYTHON_TOOLS)) packages/clipboard
-SCRIPT_TOOLS := import-photos ssh-clipboard nsxiv-open-dir latest gdiffpath quick
+SCRIPT_TOOLS := clean-cache import-photos ssh-clipboard nsxiv-open-dir latest gdiffpath quick
 
 .PHONY: help install install-screenshot-ocr lint test test-installation check build $(addprefix install-,$(PYTHON_TOOLS) $(SCRIPT_TOOLS))
 help:
@@ -23,6 +23,8 @@ define link_script
 		ln -sT "$(CURDIR)/$(1)" "$(BINDIR)/$(2)"; \
 	fi
 endef
+install-clean-cache:
+	$(call link_script,tools/clean-cache/clean-cache,clean-cache)
 install-import-photos:
 	$(call link_script,tools/import-photos/import_photos.py,import-photos)
 install-ssh-clipboard:
@@ -38,6 +40,7 @@ install-quick:
 
 lint:
 	$(UV) tool run --from ruff==0.13.3 ruff check .
+	bash -n tools/clean-cache/clean-cache
 	bash -n tools/nsxiv-open-dir/nsxiv-open-dir
 test:
 	@set -eu; for project in $(PYTHON_PROJECTS); do \
